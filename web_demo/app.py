@@ -199,6 +199,7 @@ CLUSTER_CONFIG = {
 _PRIMARY_TRACKING_LOCK = threading.Lock()
 _RUNTIME_ACTIVE_MYSQL_PRIMARY: Optional[str] = None
 _RUNTIME_ACTIVE_MONGO_PRIMARY: Optional[str] = None
+_MONGO_RR_COUNTER = 0  # bộ đếm lượt đọc xoay vòng MongoDB (RAM, dùng chung mọi request của tiến trình)
 _CONFIG_LAST_MTIME = 0.0
 
 
@@ -1257,7 +1258,9 @@ def get_mongo_client(read_mode: str = "primary", with_meta: bool = False, socket
     - Khi read_mode='secondary_preferred': Ưu tiên kết nối vào Node Secondary (Node phụ), chỉ fallback về Primary nếu toàn bộ Secondary offline.
     - Khi read_mode='nearest': Kết nối vào node gần nhất / nhanh nhất.
     - Trả về đúng nhãn vai trò: Node chính (PRIMARY) hoặc Node phụ (SECONDARY), không bao giờ gán nhầm vai trò.
+    - Khi read_mode='round_robin': mỗi lần gọi đọc node online kế tiếp (Primary hoặc Secondary), meta có rr_turn.
     """
+    global _MONGO_RR_COUNTER
     rp_map = {
         "primary": ReadPreference.PRIMARY_PREFERRED,
         "secondary_preferred": ReadPreference.SECONDARY_PREFERRED,
@@ -1301,6 +1304,45 @@ def get_mongo_client(read_mode: str = "primary", with_meta: bool = False, socket
             "role_vn": role_vn,
             "node_name": node_lbl
         }
+
+    if read_mode == "round_robin":
+        # Xoay vòng chỉ trên các node đang mở cổng; lượt thứ k đọc node online thứ (k-1) % số_node_online.
+        # Node trả lời hello nhưng không phải PRIMARY/SECONDARY (STARTUP2, RECOVERING, ARBITER...) bị bỏ qua.
+        online = [h for h in norm_nodes
+                  if is_port_open(*((h.split(":")[0], int(h.split(":")[1])) if ":" in h else (h, 27017)),
+                                  timeout=0.25, retries=1)]
+        if online:
+            with _PRIMARY_TRACKING_LOCK:
+                _MONGO_RR_COUNTER += 1
+                rr_turn = _MONGO_RR_COUNTER
+            idx = (rr_turn - 1) % len(online)
+            for h in online[idx:] + online[:idx]:
+                h_mg, p_mg = (h.split(":") if ":" in h else (h, 27017))
+                try:
+                    c = MongoClient(
+                        f"mongodb://{h_mg}:{int(p_mg)}/?directConnection=true&w=1",
+                        read_preference=ReadPreference.PRIMARY_PREFERRED,
+                        serverSelectionTimeoutMS=1000,
+                        connectTimeoutMS=1000,
+                        socketTimeoutMS=socket_timeout_ms
+                    )
+                    hello = c.admin.command("hello")
+                    is_prim = bool(hello.get("isWritablePrimary") or hello.get("ismaster"))
+                    if not (is_prim or hello.get("secondary")):
+                        c.close()
+                        continue
+                    if with_meta:
+                        meta = _make_meta(h, is_prim)
+                        meta["rr_turn"] = rr_turn
+                        return c, meta
+                    return c, h
+                except Exception:
+                    continue
+        cfg_hosts_str = ", ".join(CLUSTER_CONFIG.get("mongo_nodes", [])) or "trống"
+        raise HTTPException(
+            status_code=503,
+            detail=f"Không có node MongoDB nào khả dụng để đọc xoay vòng ({cfg_hosts_str})."
+        )
 
     online_secondaries = []
     found_primary = None
@@ -1506,13 +1548,22 @@ def get_mysql_connection(mode: str = "primary", target_host: Optional[str] = Non
         nodes = ["127.0.0.1:3306"]
 
     active_pri = get_active_mysql_primary()
+    rr_turn = None
     if target_host:
         candidates = [target_host]
     elif mode == "round_robin":
+        # Xoay vòng chỉ trên các node đang mở cổng: node tắt không chiếm lượt, nên node đứng sau nó
+        # không bị đọc 2 lần liên tiếp. Bộ đếm tăng dần (dùng chung mọi request của tiến trình app),
+        # lượt thứ k đọc node online thứ (k-1) % số_node_online.
+        online = [h for h in nodes
+                  if is_port_open(*((h.split(":")[0], int(h.split(":")[1])) if ":" in h else (h, 3306)),
+                                  timeout=0.4, retries=1)]
+        ring = online or nodes
         with _PRIMARY_TRACKING_LOCK:
-            CLUSTER_CONFIG["round_robin_idx"] = (CLUSTER_CONFIG.get("round_robin_idx", 0) + 1) % len(nodes)
-            idx = CLUSTER_CONFIG["round_robin_idx"]
-        candidates = nodes[idx:] + nodes[:idx]
+            rr_turn = int(CLUSTER_CONFIG.get("round_robin_idx", 0)) + 1
+            CLUSTER_CONFIG["round_robin_idx"] = rr_turn
+        idx = (rr_turn - 1) % len(ring)
+        candidates = ring[idx:] + ring[:idx]
     elif mode == "secondary_preferred":
         secondaries = [h for h in nodes if not is_same_mysql_host(h, active_pri)]
         candidates = secondaries + ([active_pri] if active_pri else [])
@@ -1586,6 +1637,13 @@ def get_mysql_connection(mode: str = "primary", target_host: Optional[str] = Non
                     conn.close()
                     continue
 
+            if mode == "round_robin" and gr_me["state"] in ("OFFLINE", "ERROR", "RECOVERING", "UNREACHABLE"):
+                # Node mở cổng nhưng không ONLINE trong nhóm GR (chưa join, đang bắt kịp, lỗi):
+                # dữ liệu có thể cũ, bỏ qua và nhường lượt cho node kế tiếp.
+                logger.warning(f"[MYSQL_ROUTE] round_robin bỏ qua {host}: GR state {gr_me['state']}")
+                conn.close()
+                continue
+
             role_str = "SECONDARY" if is_ro else "PRIMARY"
             role_vn = "Node phụ" if is_ro else "Node chính"
             return conn, {
@@ -1594,7 +1652,8 @@ def get_mysql_connection(mode: str = "primary", target_host: Optional[str] = Non
                 "hostname": meta["hostname"],
                 "node_name": get_node_label(host, "mysql"),
                 "role": role_str,
-                "role_vn": role_vn
+                "role_vn": role_vn,
+                "rr_turn": rr_turn
             }
         except Exception as e:
             last_err = e
@@ -2795,6 +2854,7 @@ def get_polyglot_products(
     views_map = {}
     mongo_node_used = "N/A"
     mongo_role_used = "PRIMARY"
+    mongo_meta: Dict[str, Any] = {}  # khởi tạo sẵn: không có sản phẩm khớp hoặc Mongo lỗi vẫn trả được metadata
 
     if product_ids:
         try:
@@ -2875,6 +2935,7 @@ def get_polyglot_products(
             "mongo_role": mongo_role_used,
             "mongo_role_vn": mongo_meta.get("role_vn", "Node chính" if mongo_role_used == "PRIMARY" else "Node phụ"),
             "mongo_node_name": mongo_meta.get("node_name", get_node_label(mongo_node_used, "mongo")),
+            "mongo_rr_turn": mongo_meta.get("rr_turn"),
             "mysql_latency_ms": mysql_ms,
             "mongo_latency_ms": mongo_ms,
             "total_polyglot_ms": total_ms
@@ -3772,128 +3833,339 @@ def get_order_detail(order_id: int, read_mode: Optional[str] = Query(None)):
 
 
 # benchmark
+# ---------------------------------------------------------------------------
+# BENCHMARK: helper dùng chung cho /api/benchmark/run và /api/benchmark/concurrent
+# ---------------------------------------------------------------------------
+# Mỗi loại truy vấn benchmark có một alias riêng để đếm được đúng câu đó trong
+# performance_schema.events_statements_summary_by_digest trên từng node (đối chứng phía CSDL).
+_BENCH_MARKERS = {
+    "local": "bench_local_cnt",
+    "distributed": "bench_dist_cnt",
+    "polyglot": "bench_poly_pid",
+    "concurrent": "bench_conc_pid",
+}
+_BENCH_JOIN_SQL = """
+    SELECT p.product_id, p.product_name, COUNT(oi.item_id) AS {alias}, SUM(oi.quantity * oi.unit_price) AS rev
+    FROM products p
+    LEFT JOIN order_items oi ON p.product_id = oi.product_id
+    WHERE p.product_id BETWEEN %s AND %s
+    GROUP BY p.product_id
+"""
+_BENCH_POLY_SQL = ("SELECT product_id AS {alias}, product_name, price, stock_quantity "
+                   "FROM products WHERE product_id BETWEEN %s AND %s")
+
+
+def _bench_node(meta: Optional[Dict[str, Any]], db_type: str) -> Optional[Dict[str, Any]]:
+    """Rút gọn meta node để trả trong từng lần đo."""
+    if not meta:
+        return None
+    host = meta.get("host", "")
+    return {"host": host,
+            "node_name": meta.get("node_name") or get_node_label(host, db_type),
+            "role": meta.get("role", ""),
+            "rr_turn": meta.get("rr_turn")}
+
+
+def _bench_rr_pool_mysql() -> List[Tuple[Any, Dict[str, Any]]]:
+    """
+    Mở 1 kết nối tới mỗi node MySQL do hàm định tuyến round_robin chọn (get_mysql_connection), theo đúng thứ tự xoay.
+    Gọi lặp cho tới khi đủ số node đang mở cổng hoặc hết 2 x số node cấu hình; node trùng thì đóng bỏ.
+    Node không ONLINE trong nhóm GR đã bị hàm định tuyến loại.
+    """
+    nodes = list(CLUSTER_CONFIG.get("mysql_nodes") or [])
+    open_cnt = sum(1 for h in nodes
+                   if is_port_open(*((h.split(":")[0], int(h.split(":")[1])) if ":" in h else (h, 3306)),
+                                   timeout=0.4, retries=1))
+    pool: List[Tuple[Any, Dict[str, Any]]] = []
+    seen = set()
+    for _ in range(max(1, len(nodes)) * 2):
+        if open_cnt and len(pool) >= open_cnt:
+            break
+        try:
+            conn, meta = get_mysql_connection(mode="round_robin")
+        except HTTPException:
+            break
+        if meta["host"] in seen:
+            conn.close()
+            continue
+        seen.add(meta["host"])
+        pool.append((conn, meta))
+    return pool
+
+
+def _bench_rr_pool_mongo() -> List[Tuple[Any, Dict[str, Any]]]:
+    """Như _bench_rr_pool_mysql nhưng cho MongoDB (get_mongo_client('round_robin'))."""
+    nodes = [normalize_mongo_host(h) for h in (CLUSTER_CONFIG.get("mongo_nodes") or [])]
+    open_cnt = sum(1 for h in nodes
+                   if is_port_open(*((h.split(":")[0], int(h.split(":")[1])) if ":" in h else (h, 27017)),
+                                   timeout=0.25, retries=1))
+    pool: List[Tuple[Any, Dict[str, Any]]] = []
+    seen = set()
+    for _ in range(max(1, len(nodes)) * 2):
+        if open_cnt and len(pool) >= open_cnt:
+            break
+        try:
+            client, meta = get_mongo_client("round_robin", with_meta=True)
+        except HTTPException:
+            break
+        key = normalize_mongo_host(meta["host"])
+        if key in seen:
+            client.close()
+            continue
+        seen.add(key)
+        pool.append((client, meta))
+    return pool
+
+
+def _bench_counter_snapshot() -> Dict[str, Dict[str, Any]]:
+    """
+    Đọc bộ đếm trên từng node, dùng để đối chứng node thật sự nhận truy vấn:
+    - MySQL: COUNT_STAR của các câu benchmark (nhận theo alias trong _BENCH_MARKERS) trong
+      performance_schema.events_statements_summary_by_digest, schema ecommerce_db.
+    - MongoDB: serverStatus().metrics.commands.aggregate.total (đếm MỌI aggregate trên node, kể cả của người khác).
+    Node tắt hoặc không đọc được -> None.
+    """
+    snap: Dict[str, Dict[str, Any]] = {"mysql": {}, "mongo": {}}
+
+    def _mysql_one(host: str):
+        h, p = (host.split(":") if ":" in host else (host, 3306))
+        if not is_port_open(h, int(p), timeout=0.4, retries=1):
+            return host, None
+        try:
+            c = _mysql_admin_connect(host, timeout=1.5)
+            try:
+                cur = c.cursor()
+                cur.execute(
+                    "SELECT DIGEST_TEXT, COUNT_STAR FROM performance_schema.events_statements_summary_by_digest "
+                    "WHERE SCHEMA_NAME = %s AND DIGEST_TEXT LIKE %s",
+                    (CLUSTER_CONFIG["mysql_db"], "%bench%"))
+                counts = {k: 0 for k in _BENCH_MARKERS}
+                for digest, cnt in cur.fetchall():
+                    for kind, marker in _BENCH_MARKERS.items():
+                        if marker in str(digest or ""):
+                            counts[kind] += int(cnt or 0)
+                cur.close()
+                return host, counts
+            finally:
+                c.close()
+        except Exception:
+            return host, None
+
+    def _mongo_one(host: str):
+        h, p = (host.split(":") if ":" in host else (host, 27017))
+        if not is_port_open(h, int(p), timeout=0.25, retries=1):
+            return host, None
+        try:
+            c = MongoClient(f"mongodb://{h}:{int(p)}/?directConnection=true",
+                            serverSelectionTimeoutMS=1000, connectTimeoutMS=1000, socketTimeoutMS=2000)
+            try:
+                st = c.admin.command("serverStatus")
+                return host, int(st.get("metrics", {}).get("commands", {}).get("aggregate", {}).get("total", 0))
+            finally:
+                c.close()
+        except Exception:
+            return host, None
+
+    my_nodes = list(CLUSTER_CONFIG.get("mysql_nodes") or [])
+    mg_nodes = [normalize_mongo_host(h) for h in (CLUSTER_CONFIG.get("mongo_nodes") or [])]
+    with ThreadPoolExecutor(max_workers=max(1, min(8, len(my_nodes) + len(mg_nodes)))) as ex:
+        my_f = [ex.submit(_mysql_one, h) for h in my_nodes]
+        mg_f = [ex.submit(_mongo_one, h) for h in mg_nodes]
+        for f in my_f:
+            host, val = f.result()
+            snap["mysql"][host] = val
+        for f in mg_f:
+            host, val = f.result()
+            snap["mongo"][host] = val
+    return snap
+
+
+def _bench_counter_report(before: Dict[str, Dict[str, Any]], after: Dict[str, Dict[str, Any]],
+                          rows: List[Dict[str, Any]], kinds: List[str]) -> Dict[str, Any]:
+    """
+    So hiệu số bộ đếm (sau - trước) trên từng node với số lần đo mà app ghi nhận đã chạy ở node đó.
+    MySQL khớp khi bằng đúng (alias chỉ benchmark dùng); MongoDB khớp khi >= (bộ đếm gồm cả aggregate khác).
+    """
+    exp_my: Dict[str, Dict[str, int]] = {}
+    exp_mg: Dict[str, int] = {}
+    for r in rows:
+        if r.get("error"):
+            continue
+        if r.get("mysql"):
+            h = r["mysql"]["host"]
+            exp_my.setdefault(h, {k: 0 for k in _BENCH_MARKERS})
+            exp_my[h][r["kind"]] += 1
+        if r.get("mongo"):
+            h = normalize_mongo_host(r["mongo"]["host"])
+            exp_mg[h] = exp_mg.get(h, 0) + 1
+
+    mysql_rows, mongo_rows = [], []
+    all_ok = True
+    for host, b in before["mysql"].items():
+        a = after["mysql"].get(host)
+        for kind in kinds:
+            exp = exp_my.get(host, {}).get(kind, 0)
+            if b is None or a is None:
+                delta, ok = None, exp == 0
+            else:
+                delta = a[kind] - b[kind]
+                ok = delta == exp
+            all_ok = all_ok and ok
+            mysql_rows.append({"host": host, "node_name": get_node_label(host, "mysql"), "kind": kind,
+                               "before": None if b is None else b[kind], "after": None if a is None else a[kind],
+                               "delta": delta, "expected": exp, "match": ok})
+    for host, b in before["mongo"].items():
+        a = after["mongo"].get(host)
+        exp = exp_mg.get(host, 0)
+        if b is None or a is None:
+            delta, ok = None, exp == 0
+        else:
+            delta = a - b
+            ok = delta >= exp
+        all_ok = all_ok and ok
+        mongo_rows.append({"host": host, "node_name": get_node_label(host, "mongo"),
+                           "before": b, "after": a, "delta": delta, "expected": exp, "match": ok})
+    return {
+        "mysql": mysql_rows,
+        "mongo": mongo_rows,
+        "all_match": all_ok,
+        "note": ("MySQL: số lần câu benchmark (nhận theo alias) chạy trên node, đọc từ "
+                 "performance_schema.events_statements_summary_by_digest; khớp khi bằng đúng số lần app ghi nhận. "
+                 "MongoDB: metrics.commands.aggregate.total của node; khớp khi >= vì gồm cả aggregate của người dùng khác. "
+                 "None = node tắt hoặc không đọc được."),
+    }
+
+
+def _bench_distribution(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Đếm số lần mỗi node phục vụ theo từng loại đo, và cặp MySQL x MongoDB cho truy vấn đa mô hình."""
+    dist: Dict[str, Any] = {}
+    for r in rows:
+        if r.get("error"):
+            continue
+        d = dist.setdefault(r["kind"], {"mysql": {}, "mongo": {}, "pairs": {}})
+        my = r.get("mysql")
+        mg = r.get("mongo")
+        if my:
+            d["mysql"][my["node_name"]] = d["mysql"].get(my["node_name"], 0) + 1
+        if mg:
+            d["mongo"][mg["node_name"]] = d["mongo"].get(mg["node_name"], 0) + 1
+        if my and mg:
+            key = f"MySQL {my['node_name']} + MongoDB {mg['node_name']}"
+            d["pairs"][key] = d["pairs"].get(key, 0) + 1
+    for d in dist.values():
+        for k in ("mysql", "mongo", "pairs"):
+            d[k] = dict(sorted(d[k].items()))
+    return dist
+
+
 @app.post("/api/benchmark/run")
 def run_benchmark(iterations: int = Query(50, ge=5, le=100)):
     """
-    Thực hiện đo kiểm thực tế trên CSDL để so sánh hiệu năng truy vấn đọc:
-    1. Truy vấn Cục bộ (Single-Node trên Node MySQL Primary) vs Đọc Phân tải (Read Load Balancing xoay vòng qua các Node Replicas).
-    2. Truy vấn Đơn mô hình Quan hệ (MySQL JOIN & GROUP BY) vs Truy vấn Hợp nhất Đa mô hình (Polyglot Persistence: MySQL JOIN + MongoDB Aggregation Pipeline).
-    (Ghi chú: Thao tác Ghi giao dịch ACID trên MySQL Paxos và Ghi Document NoSQL trên MongoDB được đo kiểm trực tiếp tại Tab 1 và Tab 2).
+    Đo tuần tự (một luồng, các lần đo nối tiếp nhau) để so sánh độ trễ truy vấn đọc:
+    1. Cục bộ: mọi lần đo trên MySQL Primary, 1 kết nối giữ sẵn.
+    2. Phân tán: kết nối tới các node do hàm định tuyến round_robin chọn, lần i dùng node thứ i % số node.
+    3. Đa mô hình (MySQL + MongoDB): mỗi lần đo 1 SELECT MySQL rồi 1 aggregate MongoDB (tuần tự),
+       cả hai phía xoay vòng qua các node do round_robin chọn.
+    Mỗi lần đo ghi lại node phục vụ (per_iteration); trước/sau khi đo đọc bộ đếm trên từng node để đối chứng.
+    Muốn đo nhiều request cùng lúc: POST /api/benchmark/concurrent.
     """
     results = {}
+    per_iteration: List[Dict[str, Any]] = []
+    counters_before = _bench_counter_snapshot()
 
     # 1. single node query
     local_times = []
     conn, primary_meta = get_mysql_connection(mode="primary")
+    primary_node = _bench_node(primary_meta, "mysql")
     try:
         cur = conn.cursor(dictionary=True)
         try:
             for i in range(iterations):
                 pid = (i % 100) + 1
                 t0 = time.perf_counter()
-                cur.execute("""
-                    SELECT p.product_id, p.product_name, COUNT(oi.item_id) AS cnt, SUM(oi.quantity * oi.unit_price) AS rev
-                    FROM products p
-                    LEFT JOIN order_items oi ON p.product_id = oi.product_id
-                    WHERE p.product_id BETWEEN %s AND %s
-                    GROUP BY p.product_id
-                """, (pid, pid + 15))
+                cur.execute(_BENCH_JOIN_SQL.format(alias=_BENCH_MARKERS["local"]), (pid, pid + 15))
                 cur.fetchall()
-                local_times.append((time.perf_counter() - t0) * 1000)
+                ms = (time.perf_counter() - t0) * 1000
+                local_times.append(ms)
+                per_iteration.append({"i": i + 1, "kind": "local", "mysql": primary_node, "mongo": None,
+                                      "ms": round(ms, 2)})
         finally:
             cur.close()
     finally:
         conn.close()
 
-    # 2. distributed query
+    # 2. distributed query: kết nối do round_robin chọn (bỏ node tắt / không ONLINE trong GR)
     dist_times = []
     nodes_hit = set()
-
-    online_pools = []
-    for host in CLUSTER_CONFIG["mysql_nodes"]:
-        h_str, p_int = (host.split(":") if ":" in host else (host, 3306))
-        p_int = int(p_int)
-        if is_port_open(h_str, p_int, timeout=0.25):
-            try:
-                c = mysql.connector.connect(
-                    host=h_str,
-                    port=p_int,
-                    user=CLUSTER_CONFIG["mysql_user"],
-                    password=CLUSTER_CONFIG["mysql_password"],
-                    database=CLUSTER_CONFIG["mysql_db"],
-                    charset="utf8mb4",
-                    use_unicode=True,
-                    collation="utf8mb4_unicode_ci",
-                    connection_timeout=2
-                )
-                online_pools.append((c, host))
-                nodes_hit.add(host)
-            except Exception:
-                pass
-
-    if not online_pools:
+    mysql_pool = _bench_rr_pool_mysql()
+    if not mysql_pool:
         c_fb, p_meta = get_mysql_connection(mode="primary")
-        online_pools.append((c_fb, p_meta["host"]))
-        nodes_hit.add(p_meta["host"])
+        mysql_pool.append((c_fb, p_meta))
+    for _, m in mysql_pool:
+        nodes_hit.add(m["host"])
 
-    pool_size = len(online_pools)
+    mongo_pool: List[Tuple[Any, Dict[str, Any]]] = []
+    poly_times = []
     try:
+        pool_size = len(mysql_pool)
         for i in range(iterations):
             pid = (i % 100) + 1
-            c_dist, host_name = online_pools[i % pool_size]
+            c_dist, m_meta = mysql_pool[i % pool_size]
             cur_d = c_dist.cursor(dictionary=True)
             try:
                 t0 = time.perf_counter()
-                cur_d.execute("""
-                    SELECT p.product_id, p.product_name, COUNT(oi.item_id) AS cnt, SUM(oi.quantity * oi.unit_price) AS rev
-                    FROM products p
-                    LEFT JOIN order_items oi ON p.product_id = oi.product_id
-                    WHERE p.product_id BETWEEN %s AND %s
-                    GROUP BY p.product_id
-                """, (pid, pid + 15))
+                cur_d.execute(_BENCH_JOIN_SQL.format(alias=_BENCH_MARKERS["distributed"]), (pid, pid + 15))
                 cur_d.fetchall()
-                dist_times.append((time.perf_counter() - t0) * 1000)
+                ms = (time.perf_counter() - t0) * 1000
+                dist_times.append(ms)
+                per_iteration.append({"i": i + 1, "kind": "distributed", "mysql": _bench_node(m_meta, "mysql"),
+                                      "mongo": None, "ms": round(ms, 2)})
             finally:
                 try:
                     cur_d.close()
                 except Exception:
                     pass
+
+        # 3. polyglot query: MySQL và MongoDB cùng xoay vòng qua các node
+        mongo_pool = _bench_rr_pool_mongo()
+        if not mongo_pool:
+            m_fb, mg_meta = get_mongo_client("secondary_preferred", with_meta=True)
+            mongo_pool.append((m_fb, mg_meta))
+        mg_size = len(mongo_pool)
+        for i in range(iterations):
+            pid = (i % 100) + 1
+            id_list = list(range(pid, pid + 10))
+            c_p, my_meta = mysql_pool[i % pool_size]
+            m_client, mg_meta = mongo_pool[i % mg_size]
+            mdb = m_client[CLUSTER_CONFIG["mongo_db"]]
+            cur_p = c_p.cursor(dictionary=True)
+            try:
+                t0 = time.perf_counter()
+                cur_p.execute(_BENCH_POLY_SQL.format(alias=_BENCH_MARKERS["polyglot"]), (pid, pid + 10))
+                cur_p.fetchall()
+                list(mdb["product_reviews"].aggregate([
+                    {"$match": {"product_id": {"$in": id_list}}},
+                    {"$group": {"_id": "$product_id", "avg": {"$avg": "$rating"}, "cnt": {"$sum": 1}}}
+                ]))
+                ms = (time.perf_counter() - t0) * 1000
+                poly_times.append(ms)
+                per_iteration.append({"i": i + 1, "kind": "polyglot", "mysql": _bench_node(my_meta, "mysql"),
+                                      "mongo": _bench_node(mg_meta, "mongo"), "ms": round(ms, 2)})
+            finally:
+                cur_p.close()
     finally:
-        for c, _ in online_pools:
+        for c, _ in mysql_pool:
+            try:
+                c.close()
+            except Exception:
+                pass
+        for c, _ in mongo_pool:
             try:
                 c.close()
             except Exception:
                 pass
 
-    # 3. polyglot query
-    poly_times = []
-    m_client, _ = get_mongo_client("secondary_preferred")
-    try:
-        mdb = m_client[CLUSTER_CONFIG["mongo_db"]]
-        conn_p, _ = get_mysql_connection(mode="primary")
-        try:
-            cur_p = conn_p.cursor(dictionary=True)
-            try:
-                for i in range(iterations):
-                    pid = (i % 100) + 1
-                    id_list = list(range(pid, pid + 10))
-                    t0 = time.perf_counter()
-                    cur_p.execute(
-                        "SELECT product_id, product_name, price, stock_quantity FROM products WHERE product_id BETWEEN %s AND %s",
-                        (pid, pid + 10)
-                    )
-                    cur_p.fetchall()
-                    list(mdb["product_reviews"].aggregate([
-                        {"$match": {"product_id": {"$in": id_list}}},
-                        {"$group": {"_id": "$product_id", "avg": {"$avg": "$rating"}, "cnt": {"$sum": 1}}}
-                    ]))
-                    poly_times.append((time.perf_counter() - t0) * 1000)
-            finally:
-                cur_p.close()
-        finally:
-            conn_p.close()
-    finally:
-        m_client.close()
+    counters_after = _bench_counter_snapshot()
 
     def calc_p95(arr):
         if not arr:
@@ -3935,6 +4207,10 @@ def run_benchmark(iterations: int = Query(50, ge=5, le=100)):
     results["polyglot_query"] = summarize(poly_times, local_avg_raw)
     results["iterations"] = iterations
     results["nodes_participated"] = list(nodes_hit)
+    results["per_iteration"] = per_iteration
+    results["node_distribution"] = _bench_distribution(per_iteration)
+    results["db_counter_check"] = _bench_counter_report(
+        counters_before, counters_after, per_iteration, ["local", "distributed", "polyglot"])
 
     l_avg = results["local_query"]["avg_ms"]
     d_avg = results["distributed_query"]["avg_ms"]
@@ -3954,6 +4230,112 @@ def run_benchmark(iterations: int = Query(50, ge=5, le=100)):
         "Mọi giao dịch đặt hàng ghi trên MySQL đều đảm bảo ACID qua Paxos Group Replication, trong khi MongoDB lưu trữ luồng đánh giá và log phi cấu trúc."
     ]
     return results
+
+
+@app.post("/api/benchmark/concurrent")
+def run_benchmark_concurrent(
+    n: int = Query(100, ge=10, le=300, description="Số request đọc mỗi chế độ"),
+    concurrency: int = Query(10, ge=1, le=100, description="Số request chạy cùng lúc (số luồng)"),
+    modes: str = Query("primary,round_robin", description="Danh sách chế độ, cách nhau dấu phẩy: primary | round_robin"),
+):
+    """
+    Đo ĐỒNG THỜI: mỗi chế độ gửi n request đọc đa mô hình, tối đa `concurrency` request chạy cùng lúc (ThreadPoolExecutor).
+    Mỗi request đi qua hàm định tuyến thật như một request web: get_mysql_connection(mode) -> SELECT MySQL,
+    rồi get_mongo_client(mode) -> aggregate MongoDB, đóng kết nối. Ghi lại thời điểm bắt đầu/kết thúc, node MySQL,
+    node MongoDB của từng request; tính số request chạy chồng lên nhau tối đa (bằng chứng chạy cùng lúc),
+    thông lượng thật = số request thành công / thời gian tường của cả đợt.
+    App không có pool kết nối nên thời gian mỗi request gồm cả mở kết nối; so sánh các chế độ trong cùng điều kiện.
+    """
+    mode_list = [m.strip() for m in modes.split(",") if m.strip() in ("primary", "round_robin")]
+    if not mode_list:
+        raise HTTPException(status_code=400, detail="modes phải gồm primary và/hoặc round_robin")
+
+    counters_before = _bench_counter_snapshot()
+    all_rows: List[Dict[str, Any]] = []
+    phases = []
+
+    for mode in mode_list:
+        t_phase0 = time.perf_counter()
+
+        def _one(i: int, mode=mode, t_phase0=t_phase0) -> Dict[str, Any]:
+            pid = (i % 100) + 1
+            rec: Dict[str, Any] = {"i": i + 1, "kind": "concurrent", "mode": mode,
+                                   "thread": threading.current_thread().name, "mysql": None, "mongo": None}
+            t0 = time.perf_counter()
+            rec["start_ms"] = round((t0 - t_phase0) * 1000, 2)
+            try:
+                conn, my_meta = get_mysql_connection(mode=mode)
+                rec["mysql"] = _bench_node(my_meta, "mysql")
+                try:
+                    cur = conn.cursor(dictionary=True)
+                    tq = time.perf_counter()
+                    cur.execute(_BENCH_POLY_SQL.format(alias=_BENCH_MARKERS["concurrent"]), (pid, pid + 10))
+                    cur.fetchall()
+                    rec["mysql_query_ms"] = round((time.perf_counter() - tq) * 1000, 2)
+                    cur.close()
+                finally:
+                    conn.close()
+                m_client, mg_meta = get_mongo_client(mode, with_meta=True)
+                rec["mongo"] = _bench_node(mg_meta, "mongo")
+                try:
+                    tq = time.perf_counter()
+                    list(m_client[CLUSTER_CONFIG["mongo_db"]]["product_reviews"].aggregate([
+                        {"$match": {"product_id": {"$in": list(range(pid, pid + 10))}}},
+                        {"$group": {"_id": "$product_id", "avg": {"$avg": "$rating"}, "cnt": {"$sum": 1}}}
+                    ]))
+                    rec["mongo_query_ms"] = round((time.perf_counter() - tq) * 1000, 2)
+                finally:
+                    m_client.close()
+            except Exception as e:
+                rec["error"] = str(getattr(e, "detail", e))[:200]
+            t1 = time.perf_counter()
+            rec["end_ms"] = round((t1 - t_phase0) * 1000, 2)
+            rec["ms"] = round((t1 - t0) * 1000, 2)
+            return rec
+
+        with ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix=f"bench-{mode}") as ex:
+            rows = list(ex.map(_one, range(n)))
+        wall_ms = (time.perf_counter() - t_phase0) * 1000
+
+        # số request chạy chồng lên nhau tối đa (quét các mốc bắt đầu/kết thúc; kết thúc xếp trước bắt đầu khi trùng mốc)
+        events = sorted([(r["start_ms"], 1) for r in rows] + [(r["end_ms"], -1) for r in rows],
+                        key=lambda x: (x[0], x[1]))
+        cur_c = max_c = 0
+        for _, d in events:
+            cur_c += d
+            max_c = max(max_c, cur_c)
+
+        ok_rows = [r for r in rows if not r.get("error")]
+        lat = sorted(r["ms"] for r in ok_rows)
+        dist = _bench_distribution(ok_rows).get("concurrent", {"mysql": {}, "mongo": {}, "pairs": {}})
+        phases.append({
+            "mode": mode,
+            "requests": n,
+            "concurrency": concurrency,
+            "ok": len(ok_rows),
+            "errors": n - len(ok_rows),
+            "error_samples": list({r["error"] for r in rows if r.get("error")})[:3],
+            "max_concurrent_observed": max_c,
+            "threads_used": len({r["thread"] for r in rows}),
+            "wall_ms": round(wall_ms, 2),
+            "throughput_rps": round(len(ok_rows) / (wall_ms / 1000.0), 2) if wall_ms > 0 else 0,
+            "avg_ms": round(sum(lat) / len(lat), 2) if lat else 0,
+            "p95_ms": round(lat[min(int(0.95 * len(lat)), len(lat) - 1)], 2) if lat else 0,
+            "max_ms": round(lat[-1], 2) if lat else 0,
+            "avg_mysql_query_ms": round(sum(r.get("mysql_query_ms", 0) for r in ok_rows) / len(ok_rows), 2) if ok_rows else 0,
+            "avg_mongo_query_ms": round(sum(r.get("mongo_query_ms", 0) for r in ok_rows) / len(ok_rows), 2) if ok_rows else 0,
+            "mysql_distribution": dist["mysql"],
+            "mongo_distribution": dist["mongo"],
+            "pairs": dist["pairs"],
+        })
+        all_rows.extend(rows)
+
+    counters_after = _bench_counter_snapshot()
+    return {
+        "phases": phases,
+        "requests": all_rows,
+        "db_counter_check": _bench_counter_report(counters_before, counters_after, all_rows, ["concurrent"]),
+    }
 
 
 # seed data

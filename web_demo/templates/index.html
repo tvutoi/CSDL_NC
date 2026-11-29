@@ -1526,6 +1526,56 @@
                 </div>
               </div>
 
+              <!-- Lịch sử định tuyến đọc: chỉ hiện ở Chế độ kỹ thuật + "Phân tải xoay vòng" (evidence round robin) -->
+              <div class="tech-detail" style="width: 100%">
+                <div
+                  id="rr-history-panel"
+                  class="border rounded-2 p-2 mb-3"
+                  style="display: none; background: #f8fafc">
+                  <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
+                    <div class="small">
+                      <strong>Lịch sử định tuyến đọc</strong>
+                      <span class="text-muted">
+                        &middot; mỗi lần tải bảng là một request đọc mới; server chọn node kế tiếp theo vòng
+                        (MySQL và MongoDB có bộ đếm lượt riêng)</span>
+                    </div>
+                    <div class="d-flex gap-2">
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-primary py-1 px-3"
+                        id="btn-rr-probe"
+                        onclick="runRoundRobinProbe(6)">
+                        <i class="bi bi-arrow-repeat me-1"></i>Đọc thử 6 lần
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-outline-secondary py-1 px-3"
+                        onclick="clearReadRouteHistory()">
+                        Xóa lịch sử
+                      </button>
+                    </div>
+                  </div>
+                  <div class="table-responsive">
+                    <table class="table table-sm table-bordered align-middle mb-1 small" id="rr-history-table">
+                      <thead class="table-light">
+                        <tr>
+                          <th class="text-center" style="width: 50px">#</th>
+                          <th style="width: 90px">Giờ</th>
+                          <th>MySQL (lượt &middot; node &middot; vai trò)</th>
+                          <th class="text-end" style="width: 80px">MySQL ms</th>
+                          <th>MongoDB (lượt &middot; node &middot; vai trò)</th>
+                          <th class="text-end" style="width: 80px">Mongo ms</th>
+                        </tr>
+                      </thead>
+                      <tbody id="rr-history-body">
+                        <tr><td colspan="6" class="text-center text-muted">Chưa có lần đọc nào. Bấm "Đọc thử 6 lần".</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                  <div class="small text-muted" id="rr-history-summary"></div>
+                </div>
+              </div>
+
               <div class="table-responsive border rounded-2">
                 <table
                   class="table table-hover table-custom align-middle mb-0"
@@ -2855,6 +2905,7 @@
                       <thead>
                         <tr>
                           <th style="min-width: 250px">Kịch bản truy vấn</th>
+                          <th style="min-width: 170px">Node phục vụ (số lần)</th>
                           <th class="text-end">Trung bình (ms)</th>
                           <th class="text-end">Thấp nhất (ms)</th>
                           <th class="text-end">Cao nhất (ms)</th>
@@ -2867,7 +2918,7 @@
                       <tbody id="benchmark-table-body">
                         <tr>
                           <td
-                            colspan="8"
+                            colspan="9"
                             class="text-center py-4 text-muted"
                             style="font-size: 13px">
                             Chưa có kết quả. Chọn số vòng và bấm Chạy đo.
@@ -2897,6 +2948,30 @@
                   </div>
                 </div>
               </div>
+
+              <!-- CHI TIẾT TỪNG LẦN ĐO + ĐỐI CHỨNG BỘ ĐẾM CSDL (điền sau khi chạy đo) -->
+              <details class="mt-2" id="bench-detail-wrap" style="display: none">
+                <summary class="small fw-semibold text-dark" style="cursor: pointer">
+                  Chi tiết từng lần đo &amp; đối chứng bộ đếm trên từng node CSDL
+                </summary>
+                <div id="bench-counter-check" class="mt-2"></div>
+                <div
+                  class="table-responsive border rounded-2 mt-2"
+                  style="max-height: 320px; overflow-y: auto">
+                  <table class="table table-sm table-bordered align-middle mb-0 small">
+                    <thead class="table-light sticky-top">
+                      <tr>
+                        <th>Loại</th>
+                        <th class="text-center">Lần</th>
+                        <th>MySQL node</th>
+                        <th>MongoDB node</th>
+                        <th class="text-end">ms</th>
+                      </tr>
+                    </thead>
+                    <tbody id="bench-iter-body"></tbody>
+                  </table>
+                </div>
+              </details>
 
               <!-- BIỂU ĐỒ CHIẾM HẾT CHIỀU NGANG -->
               <div class="row mt-3">
@@ -2937,6 +3012,48 @@
                       id="benchmark-notes-list"
                       style="display: none"></ul>
                   </div>
+                </div>
+              </div>
+
+              <!-- ĐO ĐỒNG THỜI: nhiều request cùng lúc, so sánh Chỉ Primary và Xoay vòng -->
+              <div class="border rounded-2 p-3 mt-3" id="bench-concurrent-box">
+                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+                  <div>
+                    <div class="fw-semibold text-dark">Đo đồng thời (nhiều request cùng lúc)</div>
+                    <div class="text-muted" style="font-size: 12px">
+                      Mỗi request đọc MySQL rồi MongoDB qua hàm định tuyến thật; chạy lần lượt chế độ
+                      "Chỉ Node chính" và "Xoay vòng" với cùng số request và số luồng.
+                    </div>
+                  </div>
+                  <div class="d-flex align-items-center gap-2 flex-wrap">
+                    <label class="small mb-0" for="bench-conc-n">Số request:</label>
+                    <select id="bench-conc-n" class="form-select form-select-sm" style="width: 90px">
+                      <option value="50">50</option>
+                      <option value="100" selected>100</option>
+                      <option value="200">200</option>
+                    </select>
+                    <label class="small mb-0" for="bench-conc-c">Cùng lúc:</label>
+                    <select id="bench-conc-c" class="form-select form-select-sm" style="width: 80px">
+                      <option value="10" selected>10</option>
+                      <option value="20">20</option>
+                      <option value="50">50</option>
+                      <option value="100">100</option>
+                    </select>
+                    <button class="btn btn-sm btn-navy" id="btn-run-conc" onclick="runConcurrentBenchmark()">
+                      Chạy đồng thời
+                    </button>
+                    <button
+                      class="btn btn-sm btn-outline-secondary"
+                      id="btn-export-conc-csv"
+                      onclick="exportConcurrentCSV()"
+                      disabled>
+                      Xuất CSV
+                    </button>
+                  </div>
+                </div>
+                <div id="bench-conc-result" class="small text-muted">
+                  Chưa chạy. Mặc định 100 request, 10 request cùng lúc. Mức 50–100 cùng lúc mở nhiều kết nối
+                  (app không có pool), có thể chạm giới hạn max_connections của MySQL.
                 </div>
               </div>
             </div>
@@ -6373,6 +6490,88 @@
         loadProducts(1);
       }
 
+      // Lịch sử định tuyến đọc (evidence "Phân tải xoay vòng"): giữ trong RAM trình duyệt, tải lại trang là mất
+      const RR_HISTORY = [];
+      const RR_HISTORY_MAX = 12;
+      let rrHistorySeq = 0;
+
+      function updateRrPanelVisibility() {
+        const panel = document.getElementById("rr-history-panel");
+        const rmEl = document.getElementById("filter-readmode");
+        if (panel) panel.style.display = rmEl && rmEl.value === "round_robin" ? "" : "none";
+      }
+
+      function recordReadRoute(readMode, meta, mNode, mgNode) {
+        if (readMode !== "round_robin" || !mNode || !mNode.host) return; // bỏ qua lần đọc lỗi (503)
+        RR_HISTORY.unshift({
+          seq: ++rrHistorySeq,
+          time: new Date().toLocaleTimeString("vi-VN", { hour12: false }),
+          mysqlTurn: mNode.rr_turn,
+          mysqlNode: mNode.node_name || mNode.host || "-",
+          mysqlHost: mNode.host || "",
+          mysqlRole: mNode.role_vn || mNode.role || "",
+          mysqlMs: meta.mysql_latency_ms,
+          mongoTurn: meta.mongo_rr_turn,
+          mongoNode: mgNode.node_name || mgNode.host || "-",
+          mongoHost: mgNode.host || "",
+          mongoRole: mgNode.role_vn || mgNode.role || "",
+          mongoMs: meta.mongo_latency_ms,
+        });
+        if (RR_HISTORY.length > RR_HISTORY_MAX) RR_HISTORY.length = RR_HISTORY_MAX;
+        renderReadRouteHistory();
+      }
+
+      function renderReadRouteHistory() {
+        const body = document.getElementById("rr-history-body");
+        const sumEl = document.getElementById("rr-history-summary");
+        if (!body) return;
+        if (!RR_HISTORY.length) {
+          body.innerHTML = `<tr><td colspan="6" class="text-center text-muted">Chưa có lần đọc nào. Bấm "Đọc thử 6 lần".</td></tr>`;
+          if (sumEl) sumEl.textContent = "";
+          return;
+        }
+        const roleCls = (r) => (r === "Node chính" || r === "PRIMARY" ? "text-danger" : "text-success");
+        const cell = (turn, node, host, role) =>
+          `<span class="text-muted">#${turn ?? "-"}</span> &middot; <strong>${node}</strong>` +
+          ` <span class="text-muted">(${host})</span> &middot; <span class="${roleCls(role)}">${role}</span>`;
+        body.innerHTML = RR_HISTORY.map(
+          (r) => `<tr>
+            <td class="text-center">${r.seq}</td>
+            <td>${r.time}</td>
+            <td>${cell(r.mysqlTurn, r.mysqlNode, r.mysqlHost, r.mysqlRole)}</td>
+            <td class="text-end">${r.mysqlMs ?? "-"}</td>
+            <td>${cell(r.mongoTurn, r.mongoNode, r.mongoHost, r.mongoRole)}</td>
+            <td class="text-end">${r.mongoMs ?? "-"}</td>
+          </tr>`,
+        ).join("");
+        // Đếm số lần mỗi node phục vụ trong các dòng đang hiển thị
+        const count = (key) => {
+          const m = {};
+          RR_HISTORY.forEach((r) => (m[r[key]] = (m[r[key]] || 0) + 1));
+          return Object.keys(m).sort().map((k) => `${k}: ${m[k]}`).join(", ");
+        };
+        if (sumEl)
+          sumEl.innerHTML = `Phân bố ${RR_HISTORY.length} lần đọc gần nhất &mdash; MySQL: ${count("mysqlNode")} &middot; MongoDB: ${count("mongoNode")}`;
+      }
+
+      function clearReadRouteHistory() {
+        RR_HISTORY.length = 0;
+        rrHistorySeq = 0;
+        renderReadRouteHistory();
+      }
+
+      async function runRoundRobinProbe(times = 6) {
+        const btn = document.getElementById("btn-rr-probe");
+        if (btn) btn.disabled = true;
+        try {
+          for (let i = 0; i < times; i++) {
+            await loadProducts(currentCatalogPage);
+          }
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      }
+
       // 2. load products
       async function loadProducts(page) {
         if (typeof page === "number" && page >= 1) {
@@ -6384,6 +6583,7 @@
         const cat = catEl ? catEl.value : "ALL";
         const rmEl = document.getElementById("filter-readmode");
         const rm = rmEl ? rmEl.value : "primary";
+        updateRrPanelVisibility();
         const sizeEl = document.getElementById("catalog-page-size");
         const limit = sizeEl ? parseInt(sizeEl.value || "15", 10) : 15;
 
@@ -6421,6 +6621,7 @@
               `MySQL: ${formatNodeBadge(mNode, "mysql")} [${meta.mysql_latency_ms || 0} ms] &middot; ` +
               `MongoDB: ${formatNodeBadge(mgNode, "mongo")} [${meta.mongo_latency_ms || 0} ms]`;
           }
+          recordReadRoute(rm, meta, mNode, mgNode);
 
           const tbody = document.getElementById("product-table-body");
           if (cachedProducts.length === 0) {
@@ -7882,8 +8083,9 @@
 
           const rows = [
             {
+              kind: "local",
               name: "Truy vấn cục bộ (1 node)",
-              note: "Thực thi trực tiếp trên Node cục bộ, không phát sinh chi phí mạng LAN.",
+              note: "Mọi lần đo chạy trên Node chính (Primary) qua 1 kết nối giữ sẵn (vẫn đi qua mạng LAN nếu app không chạy trên máy Primary).",
               techNote:
                 "(Baseline / Single-Node) MySQL Primary &bull; SELECT FROM products LEFT JOIN order_items",
               stats: localStats,
@@ -7891,18 +8093,20 @@
               rawDiff: "mốc so sánh",
             },
             {
+              kind: "distributed",
               name: "Truy vấn phân tán (đọc qua LAN)",
-              note: "Phân tải truy vấn đọc sang các Node Replicas trong mạng LAN.",
+              note: "Xoay vòng qua các node MySQL đang ONLINE (kể cả Node chính) do hàm định tuyến round_robin chọn.",
               techNote:
-                "(Read Routing) MySQL Replicas xoay vòng &bull; SELECT FROM products LEFT JOIN order_items",
+                "(Read Routing) MySQL round_robin &bull; SELECT FROM products LEFT JOIN order_items",
               stats: distStats,
               diffHtml: formatDiffPct(distDiffPct),
               rawDiff:
                 (distDiffPct >= 0 ? "+" : "") + distDiffPct.toFixed(2) + "%",
             },
             {
+              kind: "polyglot",
               name: "Truy vấn đa mô hình (MySQL + MongoDB)",
-              note: "Kết hợp dữ liệu quan hệ MySQL và tài liệu MongoDB song song.",
+              note: "Mỗi lần đo: truy vấn MySQL rồi aggregate MongoDB (tuần tự), cả hai phía xoay vòng qua các node.",
               techNote:
                 "(Polyglot Persistence) MySQL products JOIN + MongoDB product_reviews aggregate",
               stats: polyStats,
@@ -7921,6 +8125,7 @@
                 <div class="text-muted" style="font-size: 12px; line-height: 1.35;">${r.note}</div>
                 <div class="tech-detail text-muted mt-1" style="font-family: monospace; font-size: 11px;">${r.techNote}</div>
               </td>
+              <td style="font-size: 12px;">${benchNodeCellHtml(data.node_distribution, r.kind)}</td>
               <td class="text-end fw-semibold text-dark tabular-nums">${r.stats.avg.toFixed(2)}</td>
               <td class="text-end text-secondary tabular-nums">${r.stats.min.toFixed(2)}</td>
               <td class="text-end text-secondary tabular-nums">${r.stats.max.toFixed(2)}</td>
@@ -7932,6 +8137,8 @@
           `,
             )
             .join("");
+
+          renderBenchDetail(data);
 
           const footnoteEl = document.getElementById("benchmark-footnote");
           if (footnoteEl) {
@@ -8124,6 +8331,7 @@
           lastBenchmarkData = data;
           lastBenchmarkRows = rows.map((r) => ({
             name: r.name,
+            nodes: benchNodeText(data.node_distribution, r.kind),
             avg: r.stats.avg.toFixed(2),
             min: r.stats.min.toFixed(2),
             max: r.stats.max.toFixed(2),
@@ -8145,6 +8353,185 @@
         }
       }
 
+      const BENCH_KIND_VN = {
+        local: "Cục bộ",
+        distributed: "Phân tán",
+        polyglot: "Đa mô hình (MySQL + MongoDB)",
+        concurrent: "Đồng thời",
+      };
+
+      function benchDistText(obj) {
+        return Object.entries(obj || {})
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(", ");
+      }
+
+      function benchNodeText(dist, kind) {
+        const d = (dist || {})[kind];
+        if (!d) return "";
+        const parts = [`MySQL ${benchDistText(d.mysql)}`];
+        if (d.mongo && Object.keys(d.mongo).length) parts.push(`MongoDB ${benchDistText(d.mongo)}`);
+        return parts.join(" | ");
+      }
+
+      function benchNodeCellHtml(dist, kind) {
+        const d = (dist || {})[kind];
+        if (!d) return '<span class="text-muted">-</span>';
+        let html = `<div><span class="text-muted">MySQL:</span> ${benchDistText(d.mysql) || "-"}</div>`;
+        if (d.mongo && Object.keys(d.mongo).length)
+          html += `<div><span class="text-muted">MongoDB:</span> ${benchDistText(d.mongo)}</div>`;
+        return html;
+      }
+
+      function benchCounterHtml(chk) {
+        if (!chk) return "";
+        const okBadge = (m) =>
+          m
+            ? '<span class="text-success fw-semibold">Khớp</span>'
+            : '<span class="text-danger fw-semibold">Lệch</span>';
+        const v = (x) => (x === null || x === undefined ? "không đọc được" : x);
+        const myRows = (chk.mysql || [])
+          .filter((r) => r.expected || r.delta)
+          .map(
+            (r) => `<tr><td>MySQL ${r.node_name} <span class="text-muted">(${r.host})</span></td>
+              <td>${BENCH_KIND_VN[r.kind] || r.kind}</td><td class="text-end">${v(r.before)}</td><td class="text-end">${v(r.after)}</td>
+              <td class="text-end fw-semibold">${v(r.delta)}</td><td class="text-end">${r.expected}</td><td>${okBadge(r.match)}</td></tr>`,
+          );
+        const mgRows = (chk.mongo || []).map(
+          (r) => `<tr><td>MongoDB ${r.node_name} <span class="text-muted">(${r.host})</span></td>
+            <td>aggregate</td><td class="text-end">${v(r.before)}</td><td class="text-end">${v(r.after)}</td>
+            <td class="text-end fw-semibold">${v(r.delta)}</td><td class="text-end">&ge; ${r.expected}</td><td>${okBadge(r.match)}</td></tr>`,
+        );
+        return `<div class="fw-semibold small mb-1">Đối chứng bộ đếm trên từng node CSDL:
+            ${chk.all_match ? '<span class="text-success">tất cả khớp</span>' : '<span class="text-danger">có node lệch</span>'}</div>
+          <div class="table-responsive"><table class="table table-sm table-bordered align-middle mb-1 small">
+            <thead class="table-light"><tr><th>Node</th><th>Truy vấn</th><th class="text-end">Trước</th><th class="text-end">Sau</th>
+            <th class="text-end">Tăng thêm</th><th class="text-end">App ghi nhận</th><th>Kết quả</th></tr></thead>
+            <tbody>${myRows.concat(mgRows).join("")}</tbody></table></div>
+          <div class="text-muted" style="font-size: 11.5px">${chk.note || ""}</div>`;
+      }
+
+      function renderBenchDetail(data) {
+        const wrap = document.getElementById("bench-detail-wrap");
+        const body = document.getElementById("bench-iter-body");
+        const chkEl = document.getElementById("bench-counter-check");
+        const iters = (data && data.per_iteration) || [];
+        if (!wrap || !body) return;
+        if (!iters.length) {
+          wrap.style.display = "none";
+          return;
+        }
+        wrap.style.display = "";
+        const nodeCell = (n) =>
+          n
+            ? `${n.node_name} <span class="text-muted">(${n.host}, ${n.role})</span>`
+            : '<span class="text-muted">-</span>';
+        body.innerHTML = iters
+          .map(
+            (it) => `<tr><td>${BENCH_KIND_VN[it.kind] || it.kind}</td><td class="text-center">${it.i}</td>
+              <td>${nodeCell(it.mysql)}</td><td>${nodeCell(it.mongo)}</td><td class="text-end">${it.ms}</td></tr>`,
+          )
+          .join("");
+        if (chkEl) chkEl.innerHTML = benchCounterHtml(data.db_counter_check);
+      }
+
+      let lastConcurrentData = null;
+
+      async function runConcurrentBenchmark() {
+        const btn = document.getElementById("btn-run-conc");
+        const btnCsv = document.getElementById("btn-export-conc-csv");
+        const out = document.getElementById("bench-conc-result");
+        const n = parseInt(document.getElementById("bench-conc-n").value, 10) || 100;
+        const c = parseInt(document.getElementById("bench-conc-c").value, 10) || 10;
+        btn.disabled = true;
+        btn.innerText = "Đang chạy...";
+        if (btnCsv) btnCsv.disabled = true;
+        out.innerHTML = `Đang gửi ${n} request (${c} cùng lúc) cho mỗi chế độ...`;
+        try {
+          const res = await fetch(
+            `/api/benchmark/concurrent?n=${n}&concurrency=${c}&modes=primary,round_robin`,
+            { method: "POST" },
+          );
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+          lastConcurrentData = data;
+          const modeVn = { primary: "Chỉ Node chính", round_robin: "Xoay vòng" };
+          const phaseRows = (data.phases || [])
+            .map(
+              (p) => `<tr>
+                <td class="fw-semibold">${modeVn[p.mode] || p.mode}</td>
+                <td class="text-end">${p.ok}/${p.requests}${p.errors ? ` <span class="text-danger">(${p.errors} lỗi)</span>` : ""}</td>
+                <td class="text-end">${p.max_concurrent_observed} <span class="text-muted">/ ${p.concurrency}</span></td>
+                <td class="text-end">${(p.wall_ms / 1000).toFixed(2)} s</td>
+                <td class="text-end fw-semibold">${p.throughput_rps}</td>
+                <td class="text-end">${p.avg_ms}</td>
+                <td class="text-end">${p.p95_ms}</td>
+                <td>${benchDistText(p.mysql_distribution) || "-"}</td>
+                <td>${benchDistText(p.mongo_distribution) || "-"}</td>
+              </tr>`,
+            )
+            .join("");
+          const pairRows = (data.phases || [])
+            .map(
+              (p) =>
+                `<div><span class="fw-semibold">${modeVn[p.mode] || p.mode}:</span> ${benchDistText(p.pairs) || "-"}</div>`,
+            )
+            .join("");
+          const errs = (data.phases || []).flatMap((p) => p.error_samples || []);
+          out.innerHTML = `
+            <div class="table-responsive"><table class="table table-sm table-bordered align-middle mb-2 small">
+              <thead class="table-light"><tr>
+                <th>Chế độ</th><th class="text-end">Thành công</th>
+                <th class="text-end" title="Số request chạy chồng lên nhau tối đa, tính từ mốc bắt đầu/kết thúc của từng request">Đồng thời tối đa</th>
+                <th class="text-end">Tổng thời gian</th><th class="text-end">Thông lượng (req/s)</th>
+                <th class="text-end">TB (ms)</th><th class="text-end">p95 (ms)</th>
+                <th>MySQL node (số request)</th><th>MongoDB node (số request)</th>
+              </tr></thead><tbody>${phaseRows}</tbody></table></div>
+            <div class="mb-2"><div class="fw-semibold small">Cặp MySQL + MongoDB của từng request:</div>${pairRows}</div>
+            ${errs.length ? `<div class="text-danger mb-2">Lỗi mẫu: ${errs.join(" | ")}</div>` : ""}
+            ${benchCounterHtml(data.db_counter_check)}
+            <div class="text-muted mt-1" style="font-size: 11.5px">Thời gian mỗi request gồm cả mở kết nối (app không có pool kết nối),
+              nên so sánh hai chế độ trong cùng điều kiện thay vì đọc con số tuyệt đối.
+              "Đồng thời tối đa" = số request chạy chồng lên nhau lớn nhất đo được.</div>`;
+          if (btnCsv) btnCsv.disabled = false;
+        } catch (e) {
+          out.innerHTML = `<span class="text-danger">Lỗi khi đo đồng thời: ${e.message || e}</span>`;
+        } finally {
+          btn.disabled = false;
+          btn.innerText = "Chạy đồng thời";
+        }
+      }
+
+      function exportConcurrentCSV() {
+        const reqs = (lastConcurrentData && lastConcurrentData.requests) || [];
+        if (!reqs.length) {
+          alert("Chưa có kết quả đo đồng thời để xuất CSV.");
+          return;
+        }
+        const rows = [
+          "Chế độ,Request,Luồng,Bắt đầu (ms),Kết thúc (ms),Tổng (ms),MySQL node,MySQL host,MySQL vai trò,MongoDB node,MongoDB host,MongoDB vai trò,Lỗi",
+        ];
+        reqs.forEach((r) => {
+          const my = r.mysql || {};
+          const mg = r.mongo || {};
+          const err = String(r.error || "").replace(/"/g, "'");
+          rows.push(
+            `"${r.mode}",${r.i},"${r.thread}",${r.start_ms},${r.end_ms},${r.ms},"${my.node_name || ""}","${my.host || ""}","${my.role || ""}","${mg.node_name || ""}","${mg.host || ""}","${mg.role || ""}","${err}"`,
+          );
+        });
+        const blob = new Blob(["﻿" + rows.join("\r\n")], {
+          type: "text/csv;charset=utf-8;",
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `do_dong_thoi_${new Date().toISOString().slice(0, 10)}.csv`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      }
+
       function exportBenchmarkCSV() {
         if (!lastBenchmarkRows || lastBenchmarkRows.length === 0) {
           alert("Chưa có kết quả đo kiểm để xuất CSV.");
@@ -8152,6 +8539,7 @@
         }
         const headers = [
           "Kịch bản truy vấn",
+          "Node phục vụ (số lần)",
           "Trung bình (ms)",
           "Thấp nhất (ms)",
           "Cao nhất (ms)",
@@ -8163,9 +8551,22 @@
         const csvRows = [headers.join(",")];
         lastBenchmarkRows.forEach((r) => {
           csvRows.push(
-            `"${r.name}",${r.avg},${r.min},${r.max},${r.p95},${r.stdDev},"${r.pctDiff}",${r.throughput}`,
+            `"${r.name}","${r.nodes}",${r.avg},${r.min},${r.max},${r.p95},${r.stdDev},"${r.pctDiff}",${r.throughput}`,
           );
         });
+        // Chi tiết từng lần đo kèm node phục vụ
+        const iters = (lastBenchmarkData && lastBenchmarkData.per_iteration) || [];
+        if (iters.length) {
+          csvRows.push("");
+          csvRows.push("Loại,Lần,MySQL node,MySQL host,MySQL vai trò,MongoDB node,MongoDB host,MongoDB vai trò,ms");
+          iters.forEach((it) => {
+            const my = it.mysql || {};
+            const mg = it.mongo || {};
+            csvRows.push(
+              `"${BENCH_KIND_VN[it.kind] || it.kind}",${it.i},"${my.node_name || ""}","${my.host || ""}","${my.role || ""}","${mg.node_name || ""}","${mg.host || ""}","${mg.role || ""}",${it.ms}`,
+            );
+          });
+        }
         const csvContent = "\uFEFF" + csvRows.join("\r\n");
         const blob = new Blob([csvContent], {
           type: "text/csv;charset=utf-8;",
