@@ -3112,8 +3112,8 @@
                   <div>
                     <div class="fw-semibold text-dark">Đo đồng thời (nhiều request cùng lúc)</div>
                     <div class="text-muted" style="font-size: 12px">
-                      Mỗi request đọc MySQL rồi MongoDB qua hàm định tuyến thật; chạy lần lượt chế độ
-                      "Chỉ Node chính" và "Xoay vòng" với cùng số request và số luồng.
+                      Mỗi request đọc MySQL rồi MongoDB qua hàm định tuyến thật ở chế độ "Xoay vòng" (phân tải):
+                      server giao mỗi request cho node kế tiếp theo vòng.
                     </div>
                   </div>
                   <div class="d-flex align-items-center gap-2 flex-wrap">
@@ -8603,10 +8603,10 @@
         btn.disabled = true;
         btn.innerText = "Đang chạy...";
         if (btnCsv) btnCsv.disabled = true;
-        out.innerHTML = `Đang gửi ${n} request (${c} cùng lúc) cho mỗi chế độ...`;
+        out.innerHTML = `Đang gửi ${n} request (${c} cùng lúc) ở chế độ Xoay vòng...`;
         try {
           const res = await fetch(
-            `/api/benchmark/concurrent?n=${n}&concurrency=${c}&modes=primary,round_robin`,
+            `/api/benchmark/concurrent?n=${n}&concurrency=${c}&modes=round_robin`,
             { method: "POST" },
           );
           const data = await res.json();
@@ -8648,7 +8648,7 @@
             ${errs.length ? `<div class="text-danger mb-2">Lỗi mẫu: ${errs.join(" | ")}</div>` : ""}
             ${benchCounterHtml(data.db_counter_check)}
             <div class="text-muted mt-1" style="font-size: 11.5px">Thời gian mỗi request gồm cả mở kết nối (app không có pool kết nối),
-              nên so sánh hai chế độ trong cùng điều kiện thay vì đọc con số tuyệt đối.
+              nên xem phân bố node và thông lượng, không đọc con số ms tuyệt đối.
               "Đồng thời tối đa" = số request chạy chồng lên nhau lớn nhất đo được.</div>`;
           if (btnCsv) btnCsv.disabled = false;
         } catch (e) {
