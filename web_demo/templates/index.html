@@ -1296,10 +1296,6 @@
           <span id="bar-primary-summary" class="text-secondary"
             >Node chính: <strong class="text-dark">--</strong></span
           >
-          <span class="text-muted">&middot;</span>
-          <span id="bar-write-status" title="Trạng thái ghi của cụm"
-            >Trạng thái ghi: <strong class="text-muted">--</strong></span
-          >
           <span class="text-muted tech-detail">&middot;</span>
           <span id="bar-data-summary" class="text-secondary small tech-detail"
             >-- dòng MySQL &middot; -- tài liệu MongoDB</span
@@ -1315,23 +1311,6 @@
             Mở rộng &#9662;
           </button>
         </div>
-      </div>
-
-      <div
-        id="write-status-banner"
-        class="alert alert-warning d-none py-2 px-3 mb-3 small"
-        role="status">
-        <div class="d-flex flex-wrap justify-content-between align-items-start gap-2">
-          <div id="write-status-text"></div>
-          <button
-            type="button"
-            class="btn btn-sm btn-outline-dark py-0 px-2"
-            id="btn-write-status-detail"
-            onclick="toggleWriteStatusDetail()">
-            Xem chi tiết từng node
-          </button>
-        </div>
-        <div id="write-status-detail"></div>
       </div>
 
       <div id="detailedStatusBox" class="status-strip mb-3">
@@ -4998,76 +4977,6 @@
       let isFetchingClusterStatus = false;
       let clusterStatusAbortController = null;
 
-      // Nhãn "Trạng thái ghi" + băng cảnh báo "Cụm đang CHỈ ĐỌC" (từ 2026-11-30).
-      // Tính từ dữ liệu /api/cluster/status đã có (không hỏi thêm cụm), cùng quy tắc với backend:
-      // MySQL ghi được khi số node kết nối được >= write_rule.min_mysql_nodes và nhóm có Primary;
-      // MongoDB ghi được khi replica set có Primary (đa số phiếu theo rs.conf()).
-      function renderWriteStatus(data) {
-        const minNodes = (data.write_rule || {}).min_mysql_nodes || 3;
-        const mysql = data.mysql || [];
-        const mongo = data.mongodb || [];
-        const mh = data.mongo_health || {};
-        const myOnline = mysql.filter((n) => n.state && n.state.indexOf("ONLINE") !== -1).length;
-        const myPrimary = mysql.find((n) => n.role === "PRIMARY");
-        const mgPrimary = mongo.find((n) => n.state === "PRIMARY");
-        const myOk = myOnline >= minNodes && !!myPrimary;
-        const mgOk = mh.available ? !!mh.has_primary : !!mgPrimary;
-
-        const myLine = myOk
-          ? `MySQL: <strong class="text-success">ghi được</strong> (${myOnline}/${mysql.length} node hoạt động, Primary ${escapeHtml(myPrimary.node_name || "")})`
-          : myOnline < minNodes
-            ? `MySQL: <strong class="text-danger">tạm khóa ghi</strong> &ndash; chỉ ${myOnline}/${mysql.length} node hoạt động, quy tắc của nhóm cần &ge; ${minNodes}/${mysql.length} (đa số của cụm) để chống phân mảnh dữ liệu.`
-            : `MySQL: <strong class="text-danger">tạm khóa ghi</strong> &ndash; nhóm Group Replication chưa có Primary đủ đa số.`;
-        const mgLine = mgOk
-          ? `MongoDB: <strong class="text-success">ghi được</strong>` +
-            (mh.available ? ` (${mh.healthy_voters}/${mh.total_votes} phiếu khỏe, Primary ${escapeHtml((mgPrimary || {}).node_name || "")})` : "")
-          : mh.available
-            ? `MongoDB: <strong class="text-danger">tạm khóa ghi</strong> &ndash; chỉ ${mh.healthy_voters}/${mh.total_votes} phiếu khỏe, cần &ge; ${mh.majority} để bầu Primary (phiếu tính theo cấu hình replica set).`
-            : `MongoDB: <strong class="text-danger">tạm khóa ghi</strong> &ndash; không có Primary, không đọc được cấu hình replica set.`;
-
-        const bar = document.getElementById("bar-write-status");
-        if (bar) {
-          const label = myOk && mgOk
-            ? `<span class="badge bg-success">Ghi được</span>`
-            : !myOk && !mgOk
-              ? `<span class="badge bg-danger">Chỉ đọc</span>`
-              : `<span class="badge bg-warning text-dark">Chỉ đọc một phần</span>`;
-          bar.innerHTML = `Trạng thái ghi: ${label}`;
-          bar.setAttribute("title", `${myLine} | ${mgLine}`.replace(/<[^>]+>/g, ""));
-        }
-
-        const banner = document.getElementById("write-status-banner");
-        const text = document.getElementById("write-status-text");
-        if (!banner || !text) return;
-        if (myOk && mgOk) {
-          banner.classList.add("d-none");
-          const det = document.getElementById("write-status-detail");
-          if (det) det.innerHTML = "";
-          return;
-        }
-        banner.classList.remove("d-none");
-        const ts = escapeHtml(data.timestamp || new Date().toLocaleTimeString("vi-VN"));
-        text.innerHTML = `
-          <div class="fw-bold mb-1"><i class="fas fa-shield-halved me-1"></i>Cụm đang ở chế độ CHỈ ĐỌC ${myOk || mgOk ? "(một phần)" : ""} &ndash; chống phân mảnh dữ liệu (split-brain)</div>
-          <div>${myLine}</div>
-          <div>${mgLine}</div>
-          <div class="text-muted mt-1">Đọc dữ liệu vẫn hoạt động. Ứng dụng không ép bầu hay đổi cấu hình cụm. Cập nhật lúc ${ts}.</div>`;
-        window._writeStatusBlocked = { mysql: !myOk, mongo: !mgOk };
-      }
-
-      // Nút "Xem chi tiết từng node": gọi /api/cluster/write-check (chỉ đọc) cho phía đang bị chặn.
-      function toggleWriteStatusDetail() {
-        const det = document.getElementById("write-status-detail");
-        if (!det) return;
-        if (det.innerHTML.trim()) {
-          det.innerHTML = "";
-          return;
-        }
-        const blocked = window._writeStatusBlocked || { mysql: true, mongo: true };
-        if (blocked.mysql) showWriteBlockExplain(det, "mysql");
-        if (blocked.mongo) showWriteBlockExplain(det, "mongo");
-      }
-
       async function fetchClusterStatus() {
         if (isFetchingClusterStatus) return;
         isFetchingClusterStatus = true;
@@ -5109,7 +5018,6 @@
 
           // Cập nhật khung chi tiết trạng thái cụm máy chủ (tự động theo Tab 3 vs các tab khác)
           renderClusterStatusSummary(data);
-          renderWriteStatus(data);
 
           const dc = data.data_counts || {};
           const totalSql =
@@ -7724,7 +7632,6 @@
             if (fb) {
               if (res.status === 503) {
                 fb.innerHTML = `<div class="alert alert-warning py-2 px-3 mb-0 small"><i class="fas fa-shield-halved me-1"></i><strong>Tạm khóa ghi:</strong> ${data.detail}</div>`;
-                showWriteBlockExplain(fb, "mysql");
               } else {
                 fb.innerHTML = `<div class="alert alert-danger py-2 px-3 mb-0 small">${data.detail || "Không thể tạo đơn hàng (sản phẩm có thể đã hết hàng)."}</div>`;
               }
@@ -7740,68 +7647,6 @@
             btn.innerHTML = "Xác nhận đặt hàng";
             checkOrderFormValidity();
           }
-        }
-      }
-
-      // "Vì sao không ghi được?" (từ 2026-11-30): khi ghi bị 503, gọi /api/cluster/write-check (chỉ đọc trạng thái)
-      // rồi hiện bảng trạng thái từng node + lý do ngay dưới thông báo lỗi. Không thay đổi gì trên cụm.
-      async function showWriteBlockExplain(fbEl, db) {
-        if (!fbEl) return;
-        const box = document.createElement("div");
-        box.className = "border rounded bg-light p-2 mt-2 small write-explain";
-        box.innerHTML = `<span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span>Đang kiểm tra trạng thái từng node để giải thích...`;
-        fbEl.appendChild(box);
-        try {
-          const res = await fetch(`/api/cluster/write-check?db=${db}`);
-          const data = await res.json();
-          const d = data[db];
-          if (!res.ok || !d) throw new Error(data.detail || "không có dữ liệu");
-          const yes = `<span class="text-success fw-semibold">Có</span>`;
-          const no = `<span class="text-danger fw-semibold">Không</span>`;
-          let head, rows;
-          if (db === "mysql") {
-            head = `<tr><th>Node</th><th>Trạng thái trong nhóm MGR</th><th>Vai trò</th><th>Thấy ONLINE</th><th>Cần đa số</th><th>Nhận ghi?</th></tr>`;
-            rows = d.nodes
-              .map((n) => {
-                const st = !n.port_open
-                  ? "Tắt / không mở cổng 3306"
-                  : !n.reachable
-                    ? escapeHtml(n.error || "Không kết nối được")
-                    : escapeHtml(n.member_state || "-");
-                const seen = n.view_members ? `${n.view_online}/${n.view_members}` : "-";
-                const maj = n.majority ? `≥ ${n.majority}` : "-";
-                return `<tr><td>${escapeHtml(n.node_name)} <span class="text-muted">(${escapeHtml(n.host)})</span></td><td>${st}</td><td>${escapeHtml(n.role || "-")}</td><td>${seen}</td><td>${maj}</td><td>${n.reachable ? (n.can_accept_write ? yes : no) : "-"}</td></tr>`;
-              })
-              .join("");
-          } else {
-            head = `<tr><th>Node</th><th>Trạng thái replica set</th><th>Phiếu (rs.conf)</th><th>Nhận ghi?</th></tr>`;
-            rows = d.nodes
-              .map((n) => {
-                const st = !n.port_open
-                  ? "Tắt / không mở cổng 27017"
-                  : !n.reachable
-                    ? escapeHtml(n.error || "Không kết nối được")
-                    : escapeHtml(n.member_state || "-");
-                const votes = n.votes === null || n.votes === undefined ? "-" : n.votes;
-                return `<tr><td>${escapeHtml(n.node_name)} <span class="text-muted">(${escapeHtml(n.host)})</span></td><td>${st}</td><td>${votes}</td><td>${n.reachable ? (n.is_primary ? yes : no) : "-"}</td></tr>`;
-              })
-              .join("");
-          }
-          const summary =
-            db === "mongo" && d.total_votes
-              ? `<div class="mb-1">Phiếu khỏe: <strong>${d.healthy_votes}/${d.total_votes}</strong>, cần đa số <strong>≥ ${d.majority}</strong> để có Primary.</div>`
-              : db === "mysql"
-                ? `<div class="mb-1">Node MySQL mở cổng: <strong>${d.ports_open}/${d.configured_nodes}</strong> (quy tắc của nhóm cần ≥ ${d.app_rule_min_nodes}).</div>`
-                : "";
-          box.innerHTML = `
-            <div class="fw-bold mb-1"><i class="fas fa-circle-question me-1"></i>Vì sao không ghi được? (${db === "mysql" ? "MySQL Group Replication" : "MongoDB Replica Set"})</div>
-            ${summary}
-            <div class="table-responsive"><table class="table table-sm table-bordered mb-1 bg-white"><thead class="table-light">${head}</thead><tbody>${rows}</tbody></table></div>
-            <ul class="mb-1 ps-3">${d.reasons.map((r) => `<li>${escapeHtml(r)}</li>`).join("")}</ul>
-            <div class="fw-semibold ${d.can_write ? "text-success" : "text-danger"}">${escapeHtml(d.conclusion)}</div>
-            <div class="text-muted mt-1">Kiểm tra lúc ${escapeHtml(data.checked_at)}. Ứng dụng chỉ đọc trạng thái, không ép bầu hay đổi cấu hình cụm.</div>`;
-        } catch (e) {
-          box.innerHTML = `<span class="text-muted">Không lấy được trạng thái để giải thích: ${escapeHtml(e.message)}</span>`;
         }
       }
 
@@ -7917,7 +7762,6 @@
           } else {
             if (res.status === 503) {
               fb.innerHTML = `<div class="alert alert-warning py-2 px-3 mb-0 small"><i class="fas fa-shield-halved me-1"></i><strong>Tạm khóa ghi:</strong> ${data.detail}</div>`;
-              showWriteBlockExplain(fb, "mongo");
             } else {
               fb.innerHTML = `<div class="alert alert-danger py-2 px-3 mb-0 small">Lỗi: ${data.detail}</div>`;
             }
