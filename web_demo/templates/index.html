@@ -1714,6 +1714,7 @@
                           Ưu tiên đọc Node phụ
                         </option>
                         <option value="nearest">Đọc Node gần nhất</option>
+                        <option value="round_robin">Phân tải xoay vòng</option>
                       </select>
                     </div>
                     <div class="col-auto">
@@ -1722,6 +1723,51 @@
                         onclick="loadProductReviews(currentReviewProductId, 1)">
                         Làm mới
                       </button>
+                    </div>
+                  </div>
+
+                  <!-- Lịch sử định tuyến đọc MongoDB (tab Nhận xét): chỉ hiện ở Chế độ kỹ thuật + "Phân tải xoay vòng" -->
+                  <div class="tech-detail" style="width: 100%">
+                    <div
+                      id="rr-history-panel-reviews"
+                      class="border rounded-2 p-2 mb-3"
+                      style="display: none; background: #f8fafc">
+                      <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
+                        <div class="small">
+                          <strong>Lịch sử định tuyến đọc</strong>
+                          <span class="text-muted">
+                            &middot; mỗi lần tải nhận xét là một request đọc MongoDB mới; server chọn node kế tiếp theo vòng</span>
+                        </div>
+                        <div class="d-flex gap-2">
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-primary py-1 px-3"
+                            id="btn-rr-probe-reviews"
+                            onclick="runRoundRobinProbeFor('reviews', 6)">
+                            Đọc thử 6 lần
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-outline-secondary py-1 px-3"
+                            onclick="clearReadRouteHistoryFor('reviews')">
+                            Xóa lịch sử
+                          </button>
+                        </div>
+                      </div>
+                      <div class="table-responsive">
+                        <table class="table table-sm table-bordered align-middle mb-1 small">
+                          <thead class="table-light">
+                            <tr>
+                              <th class="text-center" style="width: 50px">#</th>
+                              <th style="width: 90px">Giờ</th>
+                              <th>MongoDB (lượt &middot; node &middot; vai trò)</th>
+                              <th class="text-end" style="width: 80px">Mongo ms</th>
+                            </tr>
+                          </thead>
+                          <tbody id="rr-history-body-reviews"></tbody>
+                        </table>
+                      </div>
+                      <div class="small text-muted" id="rr-history-summary-reviews"></div>
                     </div>
                   </div>
 
@@ -2307,6 +2353,51 @@
                         </option>
                         <option value="round_robin">Phân tải xoay vòng</option>
                       </select>
+                    </div>
+                  </div>
+
+                  <!-- Lịch sử định tuyến đọc MySQL (tab Đặt hàng): chỉ hiện ở Chế độ kỹ thuật + "Phân tải xoay vòng" -->
+                  <div class="tech-detail" style="width: 100%">
+                    <div
+                      id="rr-history-panel-orders"
+                      class="border rounded-2 p-2 mb-3"
+                      style="display: none; background: #f8fafc">
+                      <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
+                        <div class="small">
+                          <strong>Lịch sử định tuyến đọc</strong>
+                          <span class="text-muted">
+                            &middot; mỗi lần tải danh sách đơn là một request đọc MySQL mới; server chọn node kế tiếp theo vòng</span>
+                        </div>
+                        <div class="d-flex gap-2">
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-primary py-1 px-3"
+                            id="btn-rr-probe-orders"
+                            onclick="runRoundRobinProbeFor('orders', 6)">
+                            Đọc thử 6 lần
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-outline-secondary py-1 px-3"
+                            onclick="clearReadRouteHistoryFor('orders')">
+                            Xóa lịch sử
+                          </button>
+                        </div>
+                      </div>
+                      <div class="table-responsive">
+                        <table class="table table-sm table-bordered align-middle mb-1 small">
+                          <thead class="table-light">
+                            <tr>
+                              <th class="text-center" style="width: 50px">#</th>
+                              <th style="width: 90px">Giờ</th>
+                              <th>MySQL (lượt &middot; node &middot; vai trò)</th>
+                              <th class="text-end" style="width: 80px">MySQL ms</th>
+                            </tr>
+                          </thead>
+                          <tbody id="rr-history-body-orders"></tbody>
+                        </table>
+                      </div>
+                      <div class="small text-muted" id="rr-history-summary-orders"></div>
                     </div>
                   </div>
 
@@ -6491,85 +6582,134 @@
       }
 
       // Lịch sử định tuyến đọc (evidence "Phân tải xoay vòng"): giữ trong RAM trình duyệt, tải lại trang là mất
-      const RR_HISTORY = [];
+      // Ba phạm vi độc lập, mỗi tab một bảng: Danh mục (MySQL + MongoDB), Đặt hàng (MySQL), Nhận xét (MongoDB).
       const RR_HISTORY_MAX = 12;
-      let rrHistorySeq = 0;
+      const RR_SCOPES = {
+        catalog: {
+          select: "filter-readmode", panel: "rr-history-panel", body: "rr-history-body",
+          summary: "rr-history-summary", btn: "btn-rr-probe", dbs: ["mysql", "mongo"],
+          load: () => loadProducts(currentCatalogPage),
+        },
+        orders: {
+          select: "orders-readmode", panel: "rr-history-panel-orders", body: "rr-history-body-orders",
+          summary: "rr-history-summary-orders", btn: "btn-rr-probe-orders", dbs: ["mysql"],
+          load: () => loadRecentOrders(currentOrdersPage),
+        },
+        reviews: {
+          select: "reviews-readmode", panel: "rr-history-panel-reviews", body: "rr-history-body-reviews",
+          summary: "rr-history-summary-reviews", btn: "btn-rr-probe-reviews", dbs: ["mongo"],
+          load: () => loadProductReviews(currentReviewProductId, currentReviewPage),
+        },
+      };
+      Object.values(RR_SCOPES).forEach((s) => {
+        s.rows = [];
+        s.seq = 0;
+      });
+      const RR_DB_LABEL = { mysql: "MySQL", mongo: "MongoDB" };
 
-      function updateRrPanelVisibility() {
-        const panel = document.getElementById("rr-history-panel");
-        const rmEl = document.getElementById("filter-readmode");
-        if (panel) panel.style.display = rmEl && rmEl.value === "round_robin" ? "" : "none";
+      function updateRrPanelVisibilityFor(scope) {
+        const s = RR_SCOPES[scope];
+        const panel = document.getElementById(s.panel);
+        const rmEl = document.getElementById(s.select);
+        const on = !!rmEl && rmEl.value === "round_robin";
+        if (panel) panel.style.display = on ? "" : "none";
+        if (on) renderReadRouteHistoryFor(scope);
       }
 
-      function recordReadRoute(readMode, meta, mNode, mgNode) {
-        if (readMode !== "round_robin" || !mNode || !mNode.host) return; // bỏ qua lần đọc lỗi (503)
-        RR_HISTORY.unshift({
-          seq: ++rrHistorySeq,
+      // entry: { mysql?: {turn, node, host, role, ms}, mongo?: {...} }; bỏ qua lần đọc lỗi (không có host)
+      function recordReadRouteFor(scope, readMode, entry) {
+        const s = RR_SCOPES[scope];
+        if (readMode !== "round_robin") return;
+        if (!s.dbs.every((db) => entry[db] && entry[db].host)) return;
+        s.rows.unshift({
+          seq: ++s.seq,
           time: new Date().toLocaleTimeString("vi-VN", { hour12: false }),
-          mysqlTurn: mNode.rr_turn,
-          mysqlNode: mNode.node_name || mNode.host || "-",
-          mysqlHost: mNode.host || "",
-          mysqlRole: mNode.role_vn || mNode.role || "",
-          mysqlMs: meta.mysql_latency_ms,
-          mongoTurn: meta.mongo_rr_turn,
-          mongoNode: mgNode.node_name || mgNode.host || "-",
-          mongoHost: mgNode.host || "",
-          mongoRole: mgNode.role_vn || mgNode.role || "",
-          mongoMs: meta.mongo_latency_ms,
+          ...entry,
         });
-        if (RR_HISTORY.length > RR_HISTORY_MAX) RR_HISTORY.length = RR_HISTORY_MAX;
-        renderReadRouteHistory();
+        if (s.rows.length > RR_HISTORY_MAX) s.rows.length = RR_HISTORY_MAX;
+        renderReadRouteHistoryFor(scope);
       }
 
-      function renderReadRouteHistory() {
-        const body = document.getElementById("rr-history-body");
-        const sumEl = document.getElementById("rr-history-summary");
+      function renderReadRouteHistoryFor(scope) {
+        const s = RR_SCOPES[scope];
+        const body = document.getElementById(s.body);
+        const sumEl = document.getElementById(s.summary);
         if (!body) return;
-        if (!RR_HISTORY.length) {
-          body.innerHTML = `<tr><td colspan="6" class="text-center text-muted">Chưa có lần đọc nào. Bấm "Đọc thử 6 lần".</td></tr>`;
+        const cols = 2 + 2 * s.dbs.length;
+        if (!s.rows.length) {
+          body.innerHTML = `<tr><td colspan="${cols}" class="text-center text-muted">Chưa có lần đọc nào. Bấm "Đọc thử 6 lần".</td></tr>`;
           if (sumEl) sumEl.textContent = "";
           return;
         }
         const roleCls = (r) => (r === "Node chính" || r === "PRIMARY" ? "text-danger" : "text-success");
-        const cell = (turn, node, host, role) =>
-          `<span class="text-muted">#${turn ?? "-"}</span> &middot; <strong>${node}</strong>` +
-          ` <span class="text-muted">(${host})</span> &middot; <span class="${roleCls(role)}">${role}</span>`;
-        body.innerHTML = RR_HISTORY.map(
-          (r) => `<tr>
+        const cell = (d) =>
+          `<span class="text-muted">#${d.turn ?? "-"}</span> &middot; <strong>${escapeHtml(d.node)}</strong>` +
+          ` <span class="text-muted">(${escapeHtml(d.host)})</span> &middot; <span class="${roleCls(d.role)}">${escapeHtml(d.role)}</span>`;
+        body.innerHTML = s.rows
+          .map(
+            (r) => `<tr>
             <td class="text-center">${r.seq}</td>
             <td>${r.time}</td>
-            <td>${cell(r.mysqlTurn, r.mysqlNode, r.mysqlHost, r.mysqlRole)}</td>
-            <td class="text-end">${r.mysqlMs ?? "-"}</td>
-            <td>${cell(r.mongoTurn, r.mongoNode, r.mongoHost, r.mongoRole)}</td>
-            <td class="text-end">${r.mongoMs ?? "-"}</td>
+            ${s.dbs.map((db) => `<td>${cell(r[db])}</td><td class="text-end">${r[db].ms ?? "-"}</td>`).join("")}
           </tr>`,
-        ).join("");
+          )
+          .join("");
         // Đếm số lần mỗi node phục vụ trong các dòng đang hiển thị
-        const count = (key) => {
+        const count = (db) => {
           const m = {};
-          RR_HISTORY.forEach((r) => (m[r[key]] = (m[r[key]] || 0) + 1));
-          return Object.keys(m).sort().map((k) => `${k}: ${m[k]}`).join(", ");
+          s.rows.forEach((r) => (m[r[db].node] = (m[r[db].node] || 0) + 1));
+          return Object.keys(m).sort().map((k) => `${escapeHtml(k)}: ${m[k]}`).join(", ");
         };
         if (sumEl)
-          sumEl.innerHTML = `Phân bố ${RR_HISTORY.length} lần đọc gần nhất &mdash; MySQL: ${count("mysqlNode")} &middot; MongoDB: ${count("mongoNode")}`;
+          sumEl.innerHTML =
+            `Phân bố ${s.rows.length} lần đọc gần nhất &mdash; ` +
+            s.dbs.map((db) => `${RR_DB_LABEL[db]}: ${count(db)}`).join(" &middot; ");
       }
 
-      function clearReadRouteHistory() {
-        RR_HISTORY.length = 0;
-        rrHistorySeq = 0;
-        renderReadRouteHistory();
+      function clearReadRouteHistoryFor(scope) {
+        const s = RR_SCOPES[scope];
+        s.rows.length = 0;
+        s.seq = 0;
+        renderReadRouteHistoryFor(scope);
       }
 
-      async function runRoundRobinProbe(times = 6) {
-        const btn = document.getElementById("btn-rr-probe");
+      async function runRoundRobinProbeFor(scope, times = 6) {
+        const s = RR_SCOPES[scope];
+        const btn = document.getElementById(s.btn);
         if (btn) btn.disabled = true;
         try {
           for (let i = 0; i < times; i++) {
-            await loadProducts(currentCatalogPage);
+            await s.load();
           }
         } finally {
           if (btn) btn.disabled = false;
         }
+      }
+
+      // Giữ tên hàm cũ của tab Danh mục
+      function updateRrPanelVisibility() {
+        updateRrPanelVisibilityFor("catalog");
+      }
+      function recordReadRoute(readMode, meta, mNode, mgNode) {
+        recordReadRouteFor("catalog", readMode, {
+          mysql: mNode && {
+            turn: mNode.rr_turn, node: mNode.node_name || mNode.host || "-", host: mNode.host || "",
+            role: mNode.role_vn || mNode.role || "", ms: meta.mysql_latency_ms,
+          },
+          mongo: mgNode && {
+            turn: meta.mongo_rr_turn, node: mgNode.node_name || mgNode.host || "-", host: mgNode.host || "",
+            role: mgNode.role_vn || mgNode.role || "", ms: meta.mongo_latency_ms,
+          },
+        });
+      }
+      function renderReadRouteHistory() {
+        renderReadRouteHistoryFor("catalog");
+      }
+      function clearReadRouteHistory() {
+        clearReadRouteHistoryFor("catalog");
+      }
+      async function runRoundRobinProbe(times = 6) {
+        await runRoundRobinProbeFor("catalog", times);
       }
 
       // 2. load products
@@ -7208,6 +7348,7 @@
         const limit = sizeEl ? parseInt(sizeEl.value || "5", 10) : 5;
         const rmEl = document.getElementById("reviews-readmode");
         const readMode = rmEl ? rmEl.value : "primary";
+        updateRrPanelVisibilityFor("reviews");
         const seq = ++_reviewsReqSeq;
 
         const container = document.getElementById("product-reviews-container");
@@ -7259,6 +7400,13 @@
             };
             nodeInfoEl.innerHTML = `MongoDB: ${formatNodeBadge(mgNode, "mongo")} [${data.latency_ms || 0} ms]`;
           }
+          recordReadRouteFor("reviews", readMode, {
+            mongo: {
+              turn: data.mongo_rr_turn, node: data.mongo_node_name || data.mongo_node || "-",
+              host: data.mongo_node || "", role: data.mongo_role_vn || data.mongo_role || "",
+              ms: data.latency_ms,
+            },
+          });
           document.getElementById("selected-review-product-label").innerHTML =
             `<strong class="text-dark">${pName}</strong>`;
 
@@ -7787,6 +7935,7 @@
         const limit = sizeEl ? parseInt(sizeEl.value || "15", 10) : 15;
         const rmEl = document.getElementById("orders-readmode");
         const readMode = rmEl ? rmEl.value : "primary";
+        updateRrPanelVisibilityFor("orders");
         const kwEl = document.getElementById("orders-filter-keyword");
         const keyword = kwEl ? kwEl.value.trim() : "";
         const groupEl = document.getElementById("orders-filter-group");
@@ -7814,6 +7963,14 @@
           const nodeInfoEl = document.getElementById("orders-node-info");
           if (nodeInfoEl) {
             nodeInfoEl.innerHTML = `MySQL: ${formatNodeBadge(node, "mysql")} [${data.latency_ms || 0} ms]`;
+          }
+          if (res.ok) {
+            recordReadRouteFor("orders", readMode, {
+              mysql: {
+                turn: node.rr_turn, node: node.node_name || node.host || "-", host: node.host || "",
+                role: node.role_vn || node.role || "", ms: data.latency_ms,
+              },
+            });
           }
 
           const orders = data.orders || [];

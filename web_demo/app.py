@@ -3502,6 +3502,8 @@ def get_product_reviews_list(
             "mongo_role": active_role,
             "mongo_role_vn": mongo_meta.get("role_vn", "Node chính" if active_role == "PRIMARY" else "Node phụ"),
             "mongo_node_name": mongo_meta.get("node_name", get_node_label(active_host, "mongo")),
+            # Số lượt của bộ đếm xoay vòng Mongo (chỉ có khi read_mode=round_robin, còn lại null)
+            "mongo_rr_turn": mongo_meta.get("rr_turn"),
             "latency_ms": elapsed_ms,
             # Mốc "bây giờ" theo cùng đồng hồ với created_at: giao diện tính "x phút trước" theo mốc này
             "server_now": sync_log_store.cluster_now().strftime("%d/%m/%Y %H:%M:%S"),
