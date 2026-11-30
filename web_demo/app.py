@@ -2749,6 +2749,8 @@ def get_cluster_status(request: Request):
             status["data_counts"]["logs"] = _MONGO_COUNTS_CACHE_DATA["logs"]
 
     status["mongo_health"] = _summarize_mongo_health(mongo_results)
+    # Ngưỡng quy tắc ≥ N node MySQL của checkout, để giao diện hiện nhãn "Trạng thái ghi" (từ 2026-11-30)
+    status["write_rule"] = {"min_mysql_nodes": _CHECKOUT_MIN_MYSQL_NODES}
 
     for m in mongo_results:
         for k in ["_is_prim", "_set_name", "_reported_primary", "_optime", "_oplog_first", "_cfg_members"]:
@@ -2783,6 +2785,261 @@ def get_cluster_status(request: Request):
 
 
 # polyglot query
+# ---------------------------------------------------------------------------
+# "Vì sao không ghi được?" (từ 2026-11-30): chỉ ĐỌC trạng thái từng node để giải thích lý do bị chặn ghi.
+# Không đổi cấu hình cụm: không force_members, không đổi read_only, không reconfig / stepUp Mongo.
+# ---------------------------------------------------------------------------
+
+# Quy tắc riêng của nhóm cho checkout (ngoài quorum của MGR): cần ít nhất chừng này node MySQL mở cổng 3306.
+_CHECKOUT_MIN_MYSQL_NODES = 3
+
+
+def _split_host(host: str, default_port: int) -> Tuple[str, int]:
+    if ":" in host:
+        h, p = host.rsplit(":", 1)
+        return h, int(p)
+    return host, default_port
+
+
+def _mysql_write_diagnosis() -> Dict[str, Any]:
+    nodes = list(CLUSTER_CONFIG.get("mysql_nodes", []))
+
+    def _probe(host: str) -> Dict[str, Any]:
+        r: Dict[str, Any] = {"host": host, "node_name": get_node_label(host, "mysql"),
+                             "port_open": False, "reachable": False, "member_state": None, "role": None,
+                             "view_members": 0, "view_online": 0, "majority": None, "has_majority": False,
+                             "unreachable_peers": [], "read_only": None, "super_read_only": None,
+                             "can_accept_write": False, "error": None}
+        h, p = _split_host(host, 3306)
+        if not is_port_open(h, p, timeout=0.4, retries=1):
+            return r
+        r["port_open"] = True
+        try:
+            conn = _mysql_admin_connect(host, timeout=1.5)
+        except Exception as e:
+            r["error"] = f"cổng mở nhưng không kết nối được MySQL: {str(e)[:160]}"
+            return r
+        try:
+            cur = conn.cursor(dictionary=True)
+            cur.execute("SELECT @@server_uuid AS uuid, @@global.read_only AS ro, @@global.super_read_only AS sro")
+            meta = cur.fetchone() or {}
+            cur.execute("SELECT MEMBER_ID, MEMBER_HOST, MEMBER_PORT, MEMBER_STATE, MEMBER_ROLE "
+                        "FROM performance_schema.replication_group_members")
+            rows = cur.fetchall() or []
+            cur.close()
+        except Exception as e:
+            r["error"] = f"không đọc được trạng thái Group Replication: {str(e)[:160]}"
+            return r
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        r["reachable"] = True
+        r["read_only"] = int(meta.get("ro") or 0)
+        r["super_read_only"] = int(meta.get("sro") or 0)
+        self_row = next((x for x in rows if x.get("MEMBER_ID") == meta.get("uuid")), None)
+        state = ((self_row or {}).get("MEMBER_STATE") or "OFFLINE").upper()
+        r["member_state"] = state
+        r["role"] = ((self_row or {}).get("MEMBER_ROLE") or "").upper() or None
+        if state in ("ONLINE", "RECOVERING"):
+            # Góc nhìn (view) của chính node này: tổng thành viên nhóm và số đang ONLINE
+            total = len(rows)
+            online = sum(1 for x in rows if (x.get("MEMBER_STATE") or "").upper() == "ONLINE")
+            r["view_members"], r["view_online"] = total, online
+            r["majority"] = total // 2 + 1
+            r["has_majority"] = online >= r["majority"]
+            r["unreachable_peers"] = [f"{x.get('MEMBER_HOST')}:{x.get('MEMBER_PORT')}" for x in rows
+                                      if (x.get("MEMBER_STATE") or "").upper() == "UNREACHABLE"]
+        r["can_accept_write"] = state == "ONLINE" and r["role"] == "PRIMARY" and r["has_majority"]
+        return r
+
+    if nodes:
+        with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as ex:
+            probes = list(ex.map(_probe, nodes))
+    else:
+        probes = []
+
+    total_cfg = len(nodes)
+    ports_open = sum(1 for x in probes if x["port_open"])
+    app_rule_ok = ports_open >= _CHECKOUT_MIN_MYSQL_NODES
+    writer = next((x for x in probes if x["can_accept_write"]), None)
+    mgr_ok = writer is not None
+
+    reasons: List[str] = []
+    if writer:
+        reasons.append(
+            f"MGR: {writer['node_name']} là Primary và thấy {writer['view_online']}/{writer['view_members']} thành viên "
+            f"ONLINE (đa số cần ≥ {writer['majority']}) → về phía MGR được ghi."
+        )
+        if writer["view_members"] < total_cfg:
+            reasons.append(
+                f"Nhóm MGR hiện có {writer['view_members']} thành viên, ít hơn {total_cfg} node cấu hình (node chưa join "
+                f"hoặc đã rời nhóm có trật tự, nhóm thu nhỏ), nên đa số tính trên {writer['view_members']} thành viên."
+            )
+    else:
+        in_group = [x for x in probes if x["member_state"] in ("ONLINE", "RECOVERING")]
+        for x in in_group:
+            lost = f"; không liên lạc được: {', '.join(x['unreachable_peers'])}" if x["unreachable_peers"] else ""
+            reasons.append(
+                f"MGR: {x['node_name']} thấy {x['view_online']}/{x['view_members']} thành viên ONLINE, cần ≥ {x['majority']}"
+                f"{lost} → không đủ đa số để đồng thuận (Paxos), MGR chặn ghi để chống split-brain."
+            )
+        for x in probes:
+            if x["reachable"] and x["member_state"] not in ("ONLINE", "RECOVERING"):
+                reasons.append(f"{x['node_name']} đang chạy MySQL nhưng không ở trong nhóm MGR (trạng thái {x['member_state']}).")
+        if not in_group:
+            reasons.append("MGR: không node nào đang ở trong nhóm Group Replication → không có Primary để ghi.")
+    if not app_rule_ok:
+        reasons.append(
+            f"Quy tắc của nhóm: đặt hàng cần ≥ {_CHECKOUT_MIN_MYSQL_NODES} node MySQL hoạt động; ứng dụng chỉ thấy "
+            f"{ports_open}/{total_cfg} node mở cổng 3306 → chặn ghi (kể cả khi MGR còn cho ghi)."
+        )
+
+    can_write = app_rule_ok and mgr_ok
+    if can_write:
+        conclusion = f"Được ghi: Primary MySQL là {writer['node_name']}."
+    elif mgr_ok:
+        conclusion = "Không được ghi do quy tắc ≥ 3 node của nhóm (MGR vẫn còn Primary hợp lệ)."
+    else:
+        conclusion = "Không được ghi: MGR không có Primary đủ đa số (chống split-brain)."
+    return {
+        "configured_nodes": total_cfg,
+        "ports_open": ports_open,
+        "app_rule_min_nodes": _CHECKOUT_MIN_MYSQL_NODES,
+        "app_rule_ok": app_rule_ok,
+        "mgr_has_writable_primary": mgr_ok,
+        "primary": writer["host"] if writer else None,
+        "can_write": can_write,
+        "conclusion": conclusion,
+        "reasons": reasons,
+        "nodes": probes,
+    }
+
+
+def _mongo_write_diagnosis() -> Dict[str, Any]:
+    nodes = list(CLUSTER_CONFIG.get("mongo_nodes", []))
+
+    def _probe(host: str) -> Dict[str, Any]:
+        r: Dict[str, Any] = {"host": host, "node_name": get_node_label(host, "mongo"),
+                             "port_open": False, "reachable": False, "member_state": None,
+                             "is_primary": False, "votes": None, "_cfg_votes": None, "error": None}
+        h, p = _split_host(host, 27017)
+        if not is_port_open(h, p, timeout=0.4, retries=1):
+            return r
+        r["port_open"] = True
+        client = None
+        try:
+            client = MongoClient(f"mongodb://{h}:{p}/?directConnection=true",
+                                 serverSelectionTimeoutMS=1500, connectTimeoutMS=1500, socketTimeoutMS=3000)
+            hello = client.admin.command("hello")
+            r["reachable"] = True
+            r["is_primary"] = bool(hello.get("isWritablePrimary"))
+            r["member_state"] = "PRIMARY" if r["is_primary"] else ("SECONDARY" if hello.get("secondary") else None)
+            try:
+                st = client.admin.command("replSetGetStatus")
+                me = next((x for x in st.get("members", []) if x.get("self")), None)
+                if me and me.get("stateStr"):
+                    r["member_state"] = me["stateStr"]
+            except Exception:
+                pass
+            try:
+                cfg = client.admin.command("replSetGetConfig").get("config", {})
+                r["_cfg_votes"] = {normalize_mongo_host(x["host"]): int(x.get("votes", 1))
+                                   for x in cfg.get("members", [])}
+            except Exception:
+                pass
+            r["member_state"] = r["member_state"] or "UNKNOWN"
+        except Exception as e:
+            r["error"] = f"cổng mở nhưng không hỏi được MongoDB: {str(e)[:160]}"
+        finally:
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+        return r
+
+    if nodes:
+        with ThreadPoolExecutor(max_workers=min(8, len(nodes))) as ex:
+            probes = list(ex.map(_probe, nodes))
+    else:
+        probes = []
+
+    primary = next((x for x in probes if x["is_primary"]), None)
+    cfg_votes = (primary or {}).get("_cfg_votes") or next((x["_cfg_votes"] for x in probes if x["_cfg_votes"]), None)
+    for x in probes:
+        x.pop("_cfg_votes", None)
+        if cfg_votes is not None:
+            x["votes"] = cfg_votes.get(normalize_mongo_host(x["host"]))
+
+    reasons: List[str] = []
+    total_votes = majority = healthy = None
+    if cfg_votes:
+        total_votes = sum(cfg_votes.values())
+        majority = total_votes // 2 + 1
+        healthy_hosts = {normalize_mongo_host(x["host"]) for x in probes
+                         if x["member_state"] in ("PRIMARY", "SECONDARY")}
+        healthy = sum(v for hst, v in cfg_votes.items() if v > 0 and hst in healthy_hosts)
+        if primary:
+            reasons.append(
+                f"MongoDB: {primary['node_name']} là Primary; {healthy}/{total_votes} phiếu đang khỏe "
+                f"(đa số cần ≥ {majority}) → được ghi."
+            )
+        elif healthy >= majority:
+            reasons.append(
+                f"MongoDB: {healthy}/{total_votes} phiếu đang khỏe (đủ đa số ≥ {majority}) nhưng chưa có Primary: "
+                f"replica set đang bầu (khoảng 10–12 s), thử lại sau."
+            )
+        else:
+            reasons.append(
+                f"MongoDB: chỉ {healthy}/{total_votes} phiếu đang khỏe, cần ≥ {majority} để bầu Primary → "
+                f"không node nào nhận ghi (chỉ Primary được ghi)."
+            )
+            reasons.append(
+                "Phiếu được đếm theo cấu hình replica set (rs.conf()), không giảm khi node tắt có trật tự; "
+                "node còn lại tự hạ xuống SECONDARY để chống split-brain."
+            )
+    elif any(x["reachable"] for x in probes):
+        reasons.append("MongoDB: không đọc được cấu hình replica set từ node nào đang chạy.")
+    else:
+        reasons.append("MongoDB: không kết nối được node nào trong cấu hình.")
+
+    can_write = primary is not None
+    conclusion = (f"Được ghi: Primary MongoDB là {primary['node_name']}." if can_write
+                  else "Không được ghi: replica set không có Primary (thiếu đa số phiếu).")
+    return {
+        "configured_nodes": len(nodes),
+        "total_votes": total_votes,
+        "majority": majority,
+        "healthy_votes": healthy,
+        "primary": primary["host"] if primary else None,
+        "can_write": can_write,
+        "conclusion": conclusion,
+        "reasons": reasons,
+        "nodes": probes,
+    }
+
+
+@app.get("/api/cluster/write-check")
+def cluster_write_check(db: str = Query("all", pattern="^(mysql|mongo|all)$")):
+    """
+    Giải thích vì sao cụm được / không được ghi (chỉ đọc trạng thái, không thay đổi cụm).
+    - mysql: trạng thái GR của từng node, số thành viên ONLINE / tổng trong view của node đó, đa số cần có,
+      và quy tắc ≥ 3 node MySQL của checkout.
+    - mongo: trạng thái từng member, số phiếu khỏe / tổng phiếu trong rs.conf(), đa số cần có.
+    """
+    out: Dict[str, Any] = {"checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_my = ex.submit(_mysql_write_diagnosis) if db in ("mysql", "all") else None
+        f_mg = ex.submit(_mongo_write_diagnosis) if db in ("mongo", "all") else None
+        if f_my:
+            out["mysql"] = f_my.result()
+        if f_mg:
+            out["mongo"] = f_mg.result()
+    return out
+
+
 @app.get("/api/polyglot/products")
 def get_polyglot_products(
     category: Optional[str] = Query(None),
@@ -2978,7 +3235,7 @@ def checkout(req: OrderRequest, x_idempotency_key: Optional[str] = Header(None))
         h_str, p_int = (h.split(":") if ":" in h else (h, 3306))
         if is_port_open(h_str, int(p_int), timeout=0.25):
             online_sql.append(h)
-    if len(online_sql) < 3:
+    if len(online_sql) < _CHECKOUT_MIN_MYSQL_NODES:
         raise HTTPException(
             status_code=503,
             detail="Cụm tự động chuyển Chỉ đọc để chống phân mảnh dữ liệu (Split-Brain) khi thiếu đa số node."
